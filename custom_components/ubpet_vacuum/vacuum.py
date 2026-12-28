@@ -65,12 +65,15 @@ class UbpetVacuum(CoordinatorEntity[UbpetCoordinator], StateVacuumEntity):
 
     _attr_has_entity_name = True
     _attr_name = None
+    # NOTE: no VacuumEntityFeature.BATTERY — current Home Assistant
+    # removed it (battery level lives on a separate sensor entity
+    # now; see sensor.py). Referencing it crashes the platform
+    # import on HA 2026.x, which is what broke setup in 0.4.0/0.4.1.
     _attr_supported_features = (
         VacuumEntityFeature.START
         | VacuumEntityFeature.PAUSE
         | VacuumEntityFeature.STOP
         | VacuumEntityFeature.RETURN_HOME
-        | VacuumEntityFeature.BATTERY
         | VacuumEntityFeature.STATE
     )
 
@@ -149,22 +152,14 @@ class UbpetVacuum(CoordinatorEntity[UbpetCoordinator], StateVacuumEntity):
         return None
 
     @property
-    def battery_level(self) -> int | None:
-        """Return the battery level from the BatteryStatus report."""
-        battery = self._mqtt_state.get(STATE_BATTERY)
-        if isinstance(battery, dict):
-            level = battery.get("level")
-            if isinstance(level, int):
-                return level
-        return None
-
-    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Expose the raw cluster picture for debugging."""
         state = self._mqtt_state
         attrs: dict[str, Any] = {}
         battery = state.get(STATE_BATTERY)
         if isinstance(battery, dict):
+            if isinstance(battery.get("level"), int):
+                attrs["battery_level"] = battery["level"]
             attrs["battery_charging"] = bool(battery.get("is_charging"))
             attrs["battery_full"] = bool(battery.get("is_full"))
         if isinstance(state.get(STATE_CLEANING), int):

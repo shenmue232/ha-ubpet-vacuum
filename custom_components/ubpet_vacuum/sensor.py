@@ -10,9 +10,15 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import PERCENTAGE
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -55,9 +61,11 @@ async def async_setup_entry(
     coordinator: UbpetCoordinator = hass.data[DOMAIN][entry.entry_id]
     devices = _device_list(coordinator.data)
     _LOGGER.info("UBPet device list payload: %s", coordinator.data)
-    async_add_entities(
-        UbpetDeviceSensor(coordinator, device) for device in devices
-    )
+    entities: list[SensorEntity] = []
+    for device in devices:
+        entities.append(UbpetDeviceSensor(coordinator, device))
+        entities.append(UbpetBatterySensor(coordinator, device))
+    async_add_entities(entities)
 
 
 class UbpetDeviceSensor(CoordinatorEntity[UbpetCoordinator], SensorEntity):
@@ -90,3 +98,60 @@ class UbpetDeviceSensor(CoordinatorEntity[UbpetCoordinator], SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Expose the full raw device record for inspection."""
         return {"raw_device": self._device}
+
+
+# BatteryStatus cluster report (endpoint 10, cluster 1004, attribute 0).
+_STATE_BATTERY = (10, 1004, 0)
+
+
+class UbpetBatterySensor(CoordinatorEntity[UbpetCoordinator], SensorEntity):
+    """Battery level from the vacuum's MQTT BatteryStatus reports.
+
+    Current Home Assistant removed battery reporting from vacuum
+    entities (VacuumEntityFeature.BATTERY), so the level lives here
+    as a proper battery sensor on the same device.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Battery"
+    _attr_device_class = SensorDeviceClass.BATTERY
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(
+        self, coordinator: UbpetCoordinator, device: dict[str, Any]
+    ) -> None:
+        super().__init__(coordinator)
+        self._device_id = str(_first(device, _ID_KEYS) or id(device))
+        self._attr_unique_id = f"ubpet_{self._device_id}_battery"
+        name = str(_first(device, _NAME_KEYS) or "UBPet vacuum")
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, self._device_id)},
+            name=name,
+            manufacturer="UBTECH",
+            model="UBPet V10",
+            sw_version=device.get("firmwareVersion"),
+        )
+
+    @property
+    def _battery(self) -> dict[str, Any] | None:
+        client = self.coordinator.mqtt_client
+        if client is None:
+            return None
+        battery = client.state_snapshot().get(_STATE_BATTERY)
+        return battery if isinstance(battery, dict) else None
+
+    @property
+    def available(self) -> bool:
+        """Unavailable until a battery report has been decoded."""
+        return super().available and self._battery is not None
+
+    @property
+    def native_value(self) -> int | None:
+        """Return the battery percentage from the last report."""
+        battery = self._battery
+        if battery is not None:
+            level = battery.get("level")
+            if isinstance(level, int):
+                return level
+        return None
