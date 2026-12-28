@@ -173,13 +173,23 @@ def _ensure_mqtt_client(
     def _notify() -> None:
         hass.loop.call_soon_threadsafe(coordinator.async_update_listeners)
 
+    # The app connects to the broker with clientId "android-<userId>"
+    # (recovered from the APK's DI module, tf.c1). With any other
+    # clientId the broker accepts the connection and subscriptions
+    # but never routes the robot's reports to the session — verified
+    # live on 0.4.2/0.4.3 (connected, subscribed, zero messages while
+    # the robot cleaned). Match the app exactly. NOTE: this is only
+    # the MQTT client id; the HTTP API keeps its own X-UBT-ClientId.
+    mqtt_client_id = (
+        f"android-{user_id}" if user_id else coordinator.client.client_id
+    )
     client = UbpetMqttClient(
         loop=hass.loop,
         mqtt_info=coordinator.mqtt_info,
         product_key=str(device.get("productKey") or PRODUCT_KEY),
         device_id=str(device_id),
         user_id=str(user_id),
-        client_id=coordinator.client.client_id,
+        client_id=mqtt_client_id,
         credential_refresher=_refresh_credentials,
         on_update=_notify,
     )

@@ -193,13 +193,8 @@ class UbpetMqttClient:
             # simpler equivalent.
             f"{base}/{self._user_id}/upload/reply",
             f"{base}/{self._user_id}/shadow/property/get_reply",
-            # DIAGNOSTIC (0.4.3): broad product-key wildcard. Live
-            # testing showed mqtt_connected=true but zero messages on
-            # the app-mirroring topics above, even while the robot was
-            # cleaning. This catch-all reveals the topics the robot
-            # actually publishes on (logged in _on_message); the
-            # on_subscribe log shows whether the broker grants it.
-            f"/{self._product_key}/#",
+            # NOTE: a broad "/{productKey}/#" catch-all was tried in
+            # 0.4.3; the broker refuses it (SUBACK 128), so it is gone.
         ]
 
     # -- lifecycle ------------------------------------------------------
