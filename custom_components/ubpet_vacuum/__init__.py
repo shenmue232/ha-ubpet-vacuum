@@ -71,12 +71,19 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         self.mqtt_info: Any = None
         self.mqtt_error: str | None = None
         self.mqtt_client: UbpetMqttClient | None = None
+        self._bound_once = False
 
     async def _async_update_data(self) -> Any:
         domain = self.config_entry.data[CONF_DOMAIN_URL]
         try:
             devices = await self.client.get_devices(domain)
             await self._fetch_mqtt_info(domain)
+            if not self._bound_once:
+                # First update after (re)setup: bind MQTT to a
+                # genuinely fresh sign-in (see _rebind_mqtt). Later
+                # polls take the quiet path — no auth churn.
+                self._bound_once = True
+                await self._rebind_mqtt(domain)
             return devices
         except UcspAuthError:
             pass
@@ -122,7 +129,28 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         that renewed session: fetch fresh broker credentials and
         restart the client with them. A failure here never fails
         the update itself.
+
+        Since 0.4.7 the re-bind starts with a FULL fresh sign-in
+        (password login), not just a token refresh: live tests on
+        0.4.6 showed a refresh / a fresh broker-credential fetch
+        alone does not move the robot's traffic — the routing
+        follows a full sign-in. The price is the platform's
+        one-session rule: this signs the phone app out. Home
+        Assistant is the primary controller, so that is accepted
+        and deliberate.
         """
+        try:
+            await self.client.login(
+                domain,
+                self.config_entry.data[CONF_EMAIL],
+                self.config_entry.data[CONF_PASSWORD],
+                self.config_entry.data[CONF_AREA],
+            )
+            self._save_tokens()
+        except UcspError as err:
+            # Fall through and try the broker-credential fetch with
+            # whatever session we already hold.
+            _LOGGER.warning("UBPet fresh sign-in for re-bind failed: %s", err)
         try:
             info = await self.client.mqtt_login(domain)
         except UcspError as err:
