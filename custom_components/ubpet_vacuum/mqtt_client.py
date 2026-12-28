@@ -193,6 +193,13 @@ class UbpetMqttClient:
             # simpler equivalent.
             f"{base}/{self._user_id}/upload/reply",
             f"{base}/{self._user_id}/shadow/property/get_reply",
+            # DIAGNOSTIC (0.4.3): broad product-key wildcard. Live
+            # testing showed mqtt_connected=true but zero messages on
+            # the app-mirroring topics above, even while the robot was
+            # cleaning. This catch-all reveals the topics the robot
+            # actually publishes on (logged in _on_message); the
+            # on_subscribe log shows whether the broker grants it.
+            f"/{self._product_key}/#",
         ]
 
     # -- lifecycle ------------------------------------------------------
@@ -210,6 +217,7 @@ class UbpetMqttClient:
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message
+        client.on_subscribe = self._on_subscribe
         if self._tls:
             client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
         client.username_pw_set(
@@ -288,6 +296,24 @@ class UbpetMqttClient:
         self._send_initial_reads()
         self._notify()
 
+    def _on_subscribe(
+        self, client: mqtt.Client, userdata: Any, mid: int, granted_qos: Any
+    ) -> None:
+        # DIAGNOSTIC (0.4.3): a granted QoS of 128 means the broker
+        # refused that subscription (e.g. an ACL rule), which paho
+        # otherwise swallows silently.
+        for qos in granted_qos:
+            if qos == 128:
+                _LOGGER.warning(
+                    "UBPet MQTT subscription REFUSED by broker (mid=%s)", mid
+                )
+            else:
+                _LOGGER.info(
+                    "UBPet MQTT subscription granted (mid=%s, qos=%s)",
+                    mid,
+                    qos,
+                )
+
     def _on_disconnect(
         self, client: mqtt.Client, userdata: Any, rc: int
     ) -> None:
@@ -303,6 +329,14 @@ class UbpetMqttClient:
     def _on_message(
         self, client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage
     ) -> None:
+        # DIAGNOSTIC (0.4.3): log every arriving topic at INFO so the
+        # robot's real publish topics are visible in the HA log even
+        # if decoding then fails.
+        _LOGGER.info(
+            "UBPet MQTT message received on topic %s (%d bytes)",
+            msg.topic,
+            len(msg.payload),
+        )
         try:
             self._handle_message(msg.topic, msg.payload)
         except Exception:  # noqa: BLE001 - never kill the network loop
