@@ -203,7 +203,10 @@ class UbpetMqttClient:
         (Named connect, not start: start() below is the vacuum's
         start-cleaning command.)
         """
-        client = mqtt.Client(client_id=self._client_id)
+        client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION1,
+            client_id=self._client_id,
+        )
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message
