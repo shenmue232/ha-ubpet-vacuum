@@ -21,13 +21,37 @@ from .const import (
     CONF_DOMAIN_URL,
     CONF_REFRESH_TOKEN,
     DOMAIN,
+    PRODUCT_KEY,
 )
+from .mqtt_client import UbpetMqttClient
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.SENSOR]
+PLATFORMS = [Platform.SENSOR, Platform.VACUUM]
 
 SCAN_INTERVAL = timedelta(minutes=5)
+
+_ID_KEYS = ("deviceId", "id", "deviceSn", "sn", "deviceNo")
+
+
+def _device_list(data: Any) -> list[dict[str, Any]]:
+    """Normalise the device-list payload to a list of dicts."""
+    if isinstance(data, list):
+        return [d for d in data if isinstance(d, dict)]
+    if isinstance(data, dict):
+        for key in ("devices", "list", "records", "deviceList"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return [d for d in value if isinstance(d, dict)]
+    return []
+
+
+def _first(device: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        value = device.get(key)
+        if value not in (None, ""):
+            return value
+    return None
 
 
 class UbpetCoordinator(DataUpdateCoordinator[Any]):
@@ -46,13 +70,13 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         self.client = client
         self.mqtt_info: Any = None
         self.mqtt_error: str | None = None
-        self.mqtt_attempts: list[dict[str, Any]] = []
+        self.mqtt_client: UbpetMqttClient | None = None
 
     async def _async_update_data(self) -> Any:
         domain = self.config_entry.data[CONF_DOMAIN_URL]
         try:
             devices = await self.client.get_devices(domain)
-            await self._probe_mqtt(domain)
+            await self._fetch_mqtt_info(domain)
             return devices
         except UcspAuthError:
             pass
@@ -80,34 +104,21 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         self._save_tokens()
         return devices
 
-    async def _probe_mqtt(self, domain: str) -> None:
-        """Probe the MQTT login endpoint once, for protocol discovery.
+    async def _fetch_mqtt_info(self, domain: str) -> None:
+        """Fetch the MQTT broker credentials once, after sign-in.
 
-        Never fails the update: every attempt's answer (or the winning
-        broker URL and username) is kept for diagnostics. The broker
-        password is held in memory only and redacted from diagnostics.
+        Retried on later polls until it succeeds, then never again:
+        the broker password is held in memory only and redacted from
+        diagnostics. A failure here never fails the update itself.
         """
-        if self.mqtt_attempts:
+        if self.mqtt_info is not None:
             return
         try:
-            self.mqtt_attempts = await self.client.mqtt_login_attempts(domain)
+            self.mqtt_info = await self.client.mqtt_login(domain)
+            self.mqtt_error = None
         except UcspError as err:
             self.mqtt_error = f"{err} (code={err.code})"
-            _LOGGER.warning("UBPet MQTT probe failed: %s", self.mqtt_error)
-            return
-        for attempt in self.mqtt_attempts:
-            data = attempt.get("data")
-            if isinstance(data, dict) and data.get("mqttUrl"):
-                self.mqtt_info = data
-                self.mqtt_error = None
-                return
-        summary = "; ".join(
-            f"{a.get('attempt')}: "
-            f"{a.get('error') or (str(a.get('message')) + ' (code=' + str(a.get('code')) + ')')}"
-            for a in self.mqtt_attempts
-        )
-        self.mqtt_error = summary
-        _LOGGER.warning("UBPet MQTT probe, no success: %s", summary)
+            _LOGGER.warning("UBPet MQTT login failed: %s", self.mqtt_error)
 
     def _save_tokens(self) -> None:
         data = dict(self.config_entry.data)
@@ -120,6 +131,65 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
             self.hass.config_entries.async_update_entry(
                 self.config_entry, data=data
             )
+
+
+def _ensure_mqtt_client(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: UbpetCoordinator
+) -> None:
+    """Create and connect the MQTT client once credentials exist.
+
+    Called after the first refresh and on every coordinator update,
+    so a credentials fetch that only succeeds on a later poll still
+    gets its client. The client is kept on the coordinator (which
+    lives in hass.data as before) for the vacuum platform and
+    diagnostics to reach.
+    """
+    if coordinator.mqtt_client is not None or not coordinator.mqtt_info:
+        return
+    devices = _device_list(coordinator.data)
+    if not devices:
+        return
+    device = devices[0]
+    device_id = _first(device, _ID_KEYS)
+    if not device_id:
+        _LOGGER.warning("UBPet device record has no device id: %s", device)
+        return
+
+    user_id = device.get("userId")
+    if user_id in (None, ""):
+        # The broker username is "<appId>&<userId>&<platform>"; its
+        # middle segment is the userId the MQTT protocol addresses by.
+        parts = str(coordinator.mqtt_info.get("username", "")).split("&")
+        user_id = parts[1] if len(parts) > 1 else ""
+
+    async def _refresh_credentials() -> dict[str, Any]:
+        info = await coordinator.client.mqtt_login(
+            entry.data[CONF_DOMAIN_URL]
+        )
+        coordinator.mqtt_info = info
+        coordinator.mqtt_error = None
+        return info
+
+    def _notify() -> None:
+        hass.loop.call_soon_threadsafe(coordinator.async_update_listeners)
+
+    client = UbpetMqttClient(
+        loop=hass.loop,
+        mqtt_info=coordinator.mqtt_info,
+        product_key=str(device.get("productKey") or PRODUCT_KEY),
+        device_id=str(device_id),
+        user_id=str(user_id),
+        client_id=coordinator.client.client_id,
+        credential_refresher=_refresh_credentials,
+        on_update=_notify,
+    )
+    coordinator.mqtt_client = client
+    client.connect()
+    _LOGGER.info(
+        "UBPet MQTT client started for device %s (user %s)",
+        device_id,
+        user_id,
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -140,13 +210,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator._save_tokens()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    _ensure_mqtt_client(hass, entry, coordinator)
+    entry.async_on_unload(
+        coordinator.async_add_listener(
+            lambda: _ensure_mqtt_client(hass, entry, coordinator)
+        )
+    )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    coordinator: UbpetCoordinator | None = hass.data.get(DOMAIN, {}).get(
+        entry.entry_id
+    )
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        if coordinator is not None and coordinator.mqtt_client is not None:
+            coordinator.mqtt_client.close()
+            coordinator.mqtt_client = None
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unload_ok

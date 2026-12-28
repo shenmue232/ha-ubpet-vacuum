@@ -25,10 +25,15 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    client = coordinator.mqtt_client
     return {
         "entry_data": async_redact_data(dict(entry.data), TO_REDACT),
         "devices": async_redact_data(coordinator.data, TO_REDACT),
         "mqtt_info": async_redact_data(coordinator.mqtt_info, TO_REDACT),
         "mqtt_error": coordinator.mqtt_error,
-        "mqtt_attempts": async_redact_data(coordinator.mqtt_attempts, TO_REDACT),
+        "mqtt_connected": client.connected if client is not None else False,
+        "mqtt_state": async_redact_data(
+            client.diagnostics_state() if client is not None else {},
+            TO_REDACT,
+        ),
     }

@@ -195,9 +195,10 @@ class UcspClient:
     ) -> dict[str, Any]:
         """Send a request and report the envelope without raising.
 
-        Used by the MQTT probe, which needs to compare how the service
-        answers several request shapes. Returns a dict with
-        http_status, code, message and data (data only on success).
+        Used by mqtt_login(), whose endpoint answers some request
+        shapes with a bare server error; the caller decides what a
+        failure means. Returns a dict with http_status, code, message
+        and data (data only on success).
         """
         headers = self._signed_headers(authorized)
         kwargs: dict[str, Any] = {
@@ -236,43 +237,32 @@ class UcspClient:
             result["data"] = payload["data"]
         return result
 
-    async def mqtt_login_attempts(self, domain: str) -> list[dict[str, Any]]:
-        """Probe the MQTT login endpoint with several request shapes.
+    async def mqtt_login(self, domain: str) -> dict[str, Any]:
+        """Fetch this account's MQTT broker credentials.
 
         The U Vacuum app's MqttServiceApi method takes no parameters,
-        so the app sends no request body; v0.2.0's empty-JSON POST to
-        the area host was answered with code 10007 (server internal
-        error). This probe varies the method, the body and the host
-        (area domain vs bootstrap domain) and records every answer,
-        so one diagnostics download shows which shape the service
-        accepts. A success payload is {mqttUrl, username, password}.
+        and live testing (v0.3.0's probe) pinned the accepted shape
+        down: a signed, authorised GET with no body against the area
+        domain. POSTs — with or without a body — are answered with
+        code 10007 (server internal error). A success payload is
+        {mqttUrl, username, password}.
         """
-        path = f"{DEVICE_TRANSPORT}/mqtt/v1/login"
-        shapes = [
-            ("POST area, no body", "POST", domain, False, None),
-            ("POST area, empty JSON", "POST", domain, True, {}),
-            ("GET area", "GET", domain, False, None),
-            ("POST bootstrap, no body", "POST", BOOTSTRAP_BASE, False, None),
-            ("GET bootstrap", "GET", BOOTSTRAP_BASE, False, None),
-        ]
-        attempts: list[dict[str, Any]] = []
-        for label, method, base, send_json, body in shapes:
-            result = await self._raw_request(
-                method,
-                f"{base}{path}",
-                authorized=True,
-                send_json=send_json,
-                json_body=body,
+        result = await self._raw_request(
+            "GET",
+            f"{domain}{DEVICE_TRANSPORT}/mqtt/v1/login",
+            authorized=True,
+        )
+        data = result.get("data")
+        if isinstance(data, dict) and data.get("mqttUrl"):
+            _LOGGER.info(
+                "UBPet MQTT login ok: mqttUrl=%s username=%s",
+                data.get("mqttUrl"),
+                data.get("username"),
             )
-            result = {"attempt": label, **result}
-            attempts.append(result)
-            data = result.get("data")
-            if isinstance(data, dict) and data.get("mqttUrl"):
-                _LOGGER.info(
-                    "UBPet MQTT login ok via %s: mqttUrl=%s username=%s",
-                    label,
-                    data.get("mqttUrl"),
-                    data.get("username"),
-                )
-                break
-        return attempts
+            return data
+        message = (
+            result.get("error")
+            or result.get("message")
+            or "MQTT login failed"
+        )
+        raise UcspError(str(message), result.get("code"))

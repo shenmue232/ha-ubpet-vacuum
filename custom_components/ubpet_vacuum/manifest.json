@@ -8,5 +8,8 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/shenmue232/ha-ubpet-vacuum/issues",
   "name": "UBPet Vacuum",
-  "version": "0.3.0"
+  "requirements": [
+    "paho-mqtt==1.6.1"
+  ],
+  "version": "0.4.0"
 }
