@@ -102,7 +102,43 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
                 raise UpdateFailed(str(err)) from err
 
         self._save_tokens()
+        await self._rebind_mqtt(domain)
         return devices
+
+    async def _rebind_mqtt(self, domain: str) -> None:
+        """Re-fetch MQTT credentials and restart the MQTT client.
+
+        UBTECH's platform keeps a single active session per account
+        and appears to route the robot's MQTT traffic only to the
+        session that signed in most recently. Our broker password
+        stays *acceptable* after the phone app signs in over us —
+        the client connects and subscribes — but no traffic is
+        routed to it in either direction (live-verified 28 Dec
+        2026: zero reports during app-run cleans, and an HA start
+        command ignored, while the app showed the robot online).
+        The mirror image is the app being signed out whenever our
+        token is renewed. So whenever this coordinator renews its
+        session (refresh or fresh sign-in, above), re-bind MQTT to
+        that renewed session: fetch fresh broker credentials and
+        restart the client with them. A failure here never fails
+        the update itself.
+        """
+        try:
+            info = await self.client.mqtt_login(domain)
+        except UcspError as err:
+            self.mqtt_error = f"{err} (code={err.code})"
+            _LOGGER.warning(
+                "UBPet MQTT re-bind login failed: %s", self.mqtt_error
+            )
+            return
+        self.mqtt_info = info
+        self.mqtt_error = None
+        old_client = self.mqtt_client
+        self.mqtt_client = None
+        if old_client is not None:
+            old_client.close()
+        _ensure_mqtt_client(self.hass, self.config_entry, self)
+        _LOGGER.info("UBPet MQTT client re-bound to the renewed session")
 
     async def _fetch_mqtt_info(self, domain: str) -> None:
         """Fetch the MQTT broker credentials once, after sign-in.
@@ -174,12 +210,14 @@ def _ensure_mqtt_client(
         hass.loop.call_soon_threadsafe(coordinator.async_update_listeners)
 
     # The app connects to the broker with clientId "android-<userId>"
-    # (recovered from the APK's DI module, tf.c1). With any other
-    # clientId the broker accepts the connection and subscriptions
-    # but never routes the robot's reports to the session — verified
-    # live on 0.4.2/0.4.3 (connected, subscribed, zero messages while
-    # the robot cleaned). Match the app exactly. NOTE: this is only
-    # the MQTT client id; the HTTP API keeps its own X-UBT-ClientId.
+    # (recovered from the APK's DI module, tf.c1), so we match it.
+    # NOTE: this is only the MQTT client id; the HTTP API keeps its
+    # own X-UBT-ClientId. (An earlier build note claimed the clientId
+    # was the verified cause of the broker accepting our connection
+    # but routing nothing to it; that turned out to be wrong — the
+    # same silence occurred with the app-style clientId. The routing
+    # follows the account's most recent sign-in instead; see
+    # _rebind_mqtt.)
     mqtt_client_id = (
         f"android-{user_id}" if user_id else coordinator.client.client_id
     )
