@@ -31,6 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 
 USERCENTER = "/usercenter/v1"
 PLATFORM = "/platform/v1"
+DEVICE_TRANSPORT = "/device-transport"
 
 _SUCCESS_CODES = (0, 10000)
 
@@ -181,4 +182,20 @@ class UcspClient:
             "GET",
             f"{domain}{PLATFORM}/device-relation/user/devices",
             authorized=True,
+        )
+
+    async def mqtt_login(self, domain: str) -> Any:
+        """Ask the device-transport service for MQTT broker credentials.
+
+        This is the same call the U Vacuum app makes before it can talk
+        to a vacuum. The app receives {mqttUrl, username, password}.
+        The request body the app sends is not yet known, so an empty
+        JSON body is sent; the response (or the error) tells us what
+        the service expects.
+        """
+        return await self._request(
+            "POST",
+            f"{domain}{DEVICE_TRANSPORT}/mqtt/v1/login",
+            authorized=True,
+            json_body={},
         )

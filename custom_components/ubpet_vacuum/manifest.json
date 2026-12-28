@@ -1,10 +1,12 @@
 {
-  "domain": "ubpet_vacuum",
-  "name": "UBPet Vacuum",
-  "codeowners": ["@shenmue232"],
+  "codeowners": [
+    "@shenmue232"
+  ],
   "config_flow": true,
   "documentation": "https://github.com/shenmue232/ha-ubpet-vacuum",
+  "domain": "ubpet_vacuum",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/shenmue232/ha-ubpet-vacuum/issues",
-  "version": "0.1.0"
+  "name": "UBPet Vacuum",
+  "version": "0.2.0"
 }

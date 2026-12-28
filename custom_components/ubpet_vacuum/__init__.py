@@ -44,11 +44,15 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         )
         self.config_entry = entry
         self.client = client
+        self.mqtt_info: Any = None
+        self.mqtt_error: str | None = None
 
     async def _async_update_data(self) -> Any:
         domain = self.config_entry.data[CONF_DOMAIN_URL]
         try:
-            return await self.client.get_devices(domain)
+            devices = await self.client.get_devices(domain)
+            await self._probe_mqtt(domain)
+            return devices
         except UcspAuthError:
             pass
         except UcspError as err:
@@ -74,6 +78,32 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
 
         self._save_tokens()
         return devices
+
+    async def _probe_mqtt(self, domain: str) -> None:
+        """Fetch MQTT broker credentials once, for protocol discovery.
+
+        Never fails the update: the outcome (broker URL and username,
+        or the error) is kept for diagnostics. The broker password is
+        held in memory only and redacted from diagnostics and logs.
+        """
+        if self.mqtt_info is not None:
+            return
+        try:
+            info = await self.client.mqtt_login(domain)
+        except UcspError as err:
+            self.mqtt_error = f"{err} (code={err.code})"
+            _LOGGER.warning("UBPet MQTT login probe failed: %s", self.mqtt_error)
+            return
+        self.mqtt_info = info
+        self.mqtt_error = None
+        if isinstance(info, dict):
+            _LOGGER.info(
+                "UBPet MQTT login ok: mqttUrl=%s username=%s",
+                info.get("mqttUrl"),
+                info.get("username"),
+            )
+        else:
+            _LOGGER.info("UBPet MQTT login ok, payload type: %s", type(info))
 
     def _save_tokens(self) -> None:
         data = dict(self.config_entry.data)

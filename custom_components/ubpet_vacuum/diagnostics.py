@@ -11,7 +11,13 @@ from homeassistant.core import HomeAssistant
 
 from .const import CONF_ACCESS_TOKEN, CONF_REFRESH_TOKEN, DOMAIN
 
-TO_REDACT = {CONF_PASSWORD, CONF_EMAIL, CONF_ACCESS_TOKEN, CONF_REFRESH_TOKEN}
+TO_REDACT = {
+    CONF_PASSWORD,
+    CONF_EMAIL,
+    CONF_ACCESS_TOKEN,
+    CONF_REFRESH_TOKEN,
+    "password",
+}
 
 
 async def async_get_config_entry_diagnostics(
@@ -22,4 +28,6 @@ async def async_get_config_entry_diagnostics(
     return {
         "entry_data": async_redact_data(dict(entry.data), TO_REDACT),
         "devices": async_redact_data(coordinator.data, TO_REDACT),
+        "mqtt_info": async_redact_data(coordinator.mqtt_info, TO_REDACT),
+        "mqtt_error": coordinator.mqtt_error,
     }
