@@ -30,4 +30,5 @@ async def async_get_config_entry_diagnostics(
         "devices": async_redact_data(coordinator.data, TO_REDACT),
         "mqtt_info": async_redact_data(coordinator.mqtt_info, TO_REDACT),
         "mqtt_error": coordinator.mqtt_error,
+        "mqtt_attempts": async_redact_data(coordinator.mqtt_attempts, TO_REDACT),
     }

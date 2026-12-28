@@ -46,6 +46,7 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         self.client = client
         self.mqtt_info: Any = None
         self.mqtt_error: str | None = None
+        self.mqtt_attempts: list[dict[str, Any]] = []
 
     async def _async_update_data(self) -> Any:
         domain = self.config_entry.data[CONF_DOMAIN_URL]
@@ -80,30 +81,33 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         return devices
 
     async def _probe_mqtt(self, domain: str) -> None:
-        """Fetch MQTT broker credentials once, for protocol discovery.
+        """Probe the MQTT login endpoint once, for protocol discovery.
 
-        Never fails the update: the outcome (broker URL and username,
-        or the error) is kept for diagnostics. The broker password is
-        held in memory only and redacted from diagnostics and logs.
+        Never fails the update: every attempt's answer (or the winning
+        broker URL and username) is kept for diagnostics. The broker
+        password is held in memory only and redacted from diagnostics.
         """
-        if self.mqtt_info is not None:
+        if self.mqtt_attempts:
             return
         try:
-            info = await self.client.mqtt_login(domain)
+            self.mqtt_attempts = await self.client.mqtt_login_attempts(domain)
         except UcspError as err:
             self.mqtt_error = f"{err} (code={err.code})"
-            _LOGGER.warning("UBPet MQTT login probe failed: %s", self.mqtt_error)
+            _LOGGER.warning("UBPet MQTT probe failed: %s", self.mqtt_error)
             return
-        self.mqtt_info = info
-        self.mqtt_error = None
-        if isinstance(info, dict):
-            _LOGGER.info(
-                "UBPet MQTT login ok: mqttUrl=%s username=%s",
-                info.get("mqttUrl"),
-                info.get("username"),
-            )
-        else:
-            _LOGGER.info("UBPet MQTT login ok, payload type: %s", type(info))
+        for attempt in self.mqtt_attempts:
+            data = attempt.get("data")
+            if isinstance(data, dict) and data.get("mqttUrl"):
+                self.mqtt_info = data
+                self.mqtt_error = None
+                return
+        summary = "; ".join(
+            f"{a.get('attempt')}: "
+            f"{a.get('error') or (str(a.get('message')) + ' (code=' + str(a.get('code')) + ')')}"
+            for a in self.mqtt_attempts
+        )
+        self.mqtt_error = summary
+        _LOGGER.warning("UBPet MQTT probe, no success: %s", summary)
 
     def _save_tokens(self) -> None:
         data = dict(self.config_entry.data)

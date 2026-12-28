@@ -184,18 +184,95 @@ class UcspClient:
             authorized=True,
         )
 
-    async def mqtt_login(self, domain: str) -> Any:
-        """Ask the device-transport service for MQTT broker credentials.
+    async def _raw_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        authorized: bool = False,
+        send_json: bool = False,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Send a request and report the envelope without raising.
 
-        This is the same call the U Vacuum app makes before it can talk
-        to a vacuum. The app receives {mqttUrl, username, password}.
-        The request body the app sends is not yet known, so an empty
-        JSON body is sent; the response (or the error) tells us what
-        the service expects.
+        Used by the MQTT probe, which needs to compare how the service
+        answers several request shapes. Returns a dict with
+        http_status, code, message and data (data only on success).
         """
-        return await self._request(
-            "POST",
-            f"{domain}{DEVICE_TRANSPORT}/mqtt/v1/login",
-            authorized=True,
-            json_body={},
-        )
+        headers = self._signed_headers(authorized)
+        kwargs: dict[str, Any] = {
+            "headers": headers,
+            "timeout": aiohttp.ClientTimeout(total=30),
+        }
+        if send_json:
+            kwargs["json"] = json_body
+        else:
+            headers.pop("Content-Type", None)
+        try:
+            async with self._session.request(method, url, **kwargs) as resp:
+                http_status = resp.status
+                payload = await resp.json(content_type=None)
+        except aiohttp.ClientError as err:
+            return {"http_status": None, "error": f"Connection error: {err}"}
+        except Exception as err:  # noqa: BLE001 - probe must record, not raise
+            return {"http_status": None, "error": f"Bad response: {err}"}
+
+        if not isinstance(payload, dict):
+            return {"http_status": http_status, "error": f"Non-JSON: {payload!r}"}
+        code = payload.get("code")
+        message = payload.get("message")
+        status_obj = payload.get("status")
+        if isinstance(status_obj, dict):
+            if code is None:
+                code = status_obj.get("code")
+            if not message:
+                message = status_obj.get("message")
+        result: dict[str, Any] = {
+            "http_status": http_status,
+            "code": code,
+            "message": message,
+        }
+        if code in _SUCCESS_CODES and payload.get("data") is not None:
+            result["data"] = payload["data"]
+        return result
+
+    async def mqtt_login_attempts(self, domain: str) -> list[dict[str, Any]]:
+        """Probe the MQTT login endpoint with several request shapes.
+
+        The U Vacuum app's MqttServiceApi method takes no parameters,
+        so the app sends no request body; v0.2.0's empty-JSON POST to
+        the area host was answered with code 10007 (server internal
+        error). This probe varies the method, the body and the host
+        (area domain vs bootstrap domain) and records every answer,
+        so one diagnostics download shows which shape the service
+        accepts. A success payload is {mqttUrl, username, password}.
+        """
+        path = f"{DEVICE_TRANSPORT}/mqtt/v1/login"
+        shapes = [
+            ("POST area, no body", "POST", domain, False, None),
+            ("POST area, empty JSON", "POST", domain, True, {}),
+            ("GET area", "GET", domain, False, None),
+            ("POST bootstrap, no body", "POST", BOOTSTRAP_BASE, False, None),
+            ("GET bootstrap", "GET", BOOTSTRAP_BASE, False, None),
+        ]
+        attempts: list[dict[str, Any]] = []
+        for label, method, base, send_json, body in shapes:
+            result = await self._raw_request(
+                method,
+                f"{base}{path}",
+                authorized=True,
+                send_json=send_json,
+                json_body=body,
+            )
+            result = {"attempt": label, **result}
+            attempts.append(result)
+            data = result.get("data")
+            if isinstance(data, dict) and data.get("mqttUrl"):
+                _LOGGER.info(
+                    "UBPet MQTT login ok via %s: mqttUrl=%s username=%s",
+                    label,
+                    data.get("mqttUrl"),
+                    data.get("username"),
+                )
+                break
+        return attempts
