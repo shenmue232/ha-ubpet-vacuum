@@ -161,6 +161,7 @@ class UbpetMqttClient:
         self._lock = threading.Lock()
         self._exchange_ids = itertools.count(1)
         self._client: mqtt.Client | None = None
+        self._reread_thread: threading.Thread | None = None
         self._stopped = False
         self._refreshing_credentials = False
         self._last_auth_refresh = 0.0
@@ -230,6 +231,37 @@ class UbpetMqttClient:
         )
         client.connect_async(self._host, self._port, keepalive=60)
         client.loop_start()
+        if self._reread_thread is None or not self._reread_thread.is_alive():
+            self._reread_thread = threading.Thread(
+                target=self._reread_loop,
+                name="ubpet-mqtt-reread",
+                daemon=True,
+            )
+            self._reread_thread.start()
+
+    def _reread_loop(self) -> None:
+        """Re-send the initial attribute reads every 60 seconds.
+
+        The app re-issues its fetches on every UI sync; our one-shot
+        reads at connect time can land while the robot is asleep and
+        are then gone. Repeating them while connected means the
+        robot gets a fresh read within a minute of waking, whenever
+        that happens.
+        """
+        while not self._stopped:
+            for _ in range(60):
+                if self._stopped:
+                    return
+                time.sleep(1)
+            if self._stopped:
+                return
+            if self._client is not None and self.connected:
+                try:
+                    self._send_initial_reads()
+                except Exception:  # noqa: BLE001 - keep the loop alive
+                    _LOGGER.debug(
+                        "UBPet MQTT periodic re-read failed", exc_info=True
+                    )
 
     def close(self) -> None:
         """Disconnect and stop the network thread."""
@@ -286,7 +318,14 @@ class UbpetMqttClient:
         self.last_error = None
         _LOGGER.info("UBPet MQTT connected")
         for topic in self._subscribe_topics():
-            client.subscribe(topic, qos=0)
+            # QoS 1, matching the app: every subscription it makes
+            # requests AT_LEAST_ONCE (Lfe/i;->h() -> Subscription
+            # qosValue=1; transport dig 28 Dec 2026). We originally
+            # subscribed at QoS 0; UBTECH's gateway granted those
+            # subscriptions but delivered nothing to them, live
+            # through whole cleans — the app's QoS 1 is the one
+            # wire-level difference in the whole stack.
+            client.subscribe(topic, qos=1)
             _LOGGER.debug("UBPet MQTT subscribed to %s", topic)
         self._send_initial_reads()
         self._notify()
