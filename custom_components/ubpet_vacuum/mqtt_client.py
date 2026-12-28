@@ -21,8 +21,8 @@ safe to call from the Home Assistant event loop.
 from __future__ import annotations
 
 import asyncio
-import itertools
 import logging
+import random
 import ssl
 import threading
 import time
@@ -159,7 +159,6 @@ class UbpetMqttClient:
         self._map_id: str | None = None
 
         self._lock = threading.Lock()
-        self._exchange_ids = itertools.count(1)
         self._client: mqtt.Client | None = None
         self._reread_thread: threading.Thread | None = None
         self._stopped = False
@@ -465,7 +464,14 @@ class UbpetMqttClient:
             source_node_id=self._user_id,
             destination_node_id=self._device_id,
             message_id=f"1-{uuid.uuid4()}",
-            exchange_id=next(self._exchange_ids),
+            # The app draws every exchange_id fresh from
+            # kotlin.random.Random — uniform over the full 32-bit
+            # range, no sequence. Our original 1, 2, 3... counter
+            # replayed the same tiny ids on every start, in the one
+            # field whose job is telling exchanges apart; if the
+            # robot/gateway dedupes on it, every request looked
+            # like a replay. (Fixed in 0.4.8.)
+            exchange_id=random.getrandbits(32),
             message_flags=126,
         )
 
