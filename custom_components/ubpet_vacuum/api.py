@@ -115,6 +115,27 @@ class UcspClient:
         if http_status == 401 or (code is not None and code not in _SUCCESS_CODES):
             raise UcspAuthError(message or f"Request failed ({code})", code)
         if data is None:
+            if authorized and message and any(
+                phrase in message.lower()
+                for phrase in (
+                    "access denied",
+                    "unauthorized",
+                    "unauthorised",
+                    "invalid token",
+                    "token expired",
+                    "login required",
+                )
+            ):
+                # UCSP answers a killed/superseded session on
+                # authorised endpoints with a SUCCESS-coded
+                # envelope, no data and a denial message instead
+                # of a 401 (from 29 Dec 02:21 the device list
+                # failed this way for hours and the coordinator's
+                # refresh/sign-in recovery never ran, because the
+                # denial was classified as a generic error). It is
+                # an auth failure — classify it as one so the
+                # recovery path runs. (Fixed in 0.5.0.)
+                raise UcspAuthError(message, code)
             raise UcspError(message or f"No data in response from {url}", code)
         return data
 
