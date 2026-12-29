@@ -7,6 +7,12 @@ CONF_DOMAIN_URL = "domain_url"
 CONF_CLIENT_ID = "client_id"
 CONF_ACCESS_TOKEN = "access_token"
 CONF_REFRESH_TOKEN = "refresh_token"
+# Sign-in refusal bookkeeping (0.5.1), kept in the entry data so it
+# survives the fresh coordinator built for every setup attempt:
+# the wall-clock time of the last failed sign-in, and the client id
+# whose sign-in was last refused (for one-time identity rotation).
+CONF_LAST_LOGIN_FAILURE = "last_login_failure"
+CONF_DENIED_CLIENT_ID = "denied_client_id"
 
 DEFAULT_AREA = "GB"
 

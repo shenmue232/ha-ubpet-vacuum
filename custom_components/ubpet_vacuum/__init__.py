@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from datetime import timedelta
 from typing import Any
 
@@ -20,7 +21,9 @@ from .const import (
     CONF_ACCESS_TOKEN,
     CONF_AREA,
     CONF_CLIENT_ID,
+    CONF_DENIED_CLIENT_ID,
     CONF_DOMAIN_URL,
+    CONF_LAST_LOGIN_FAILURE,
     CONF_REFRESH_TOKEN,
     DOMAIN,
     PRODUCT_KEY,
@@ -32,6 +35,13 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SENSOR, Platform.VACUUM]
 
 SCAN_INTERVAL = timedelta(minutes=5)
+
+# After a failed sign-in, wait this long before trying another one
+# (0.5.1). The stamp is kept in the config entry data, so unlike
+# 0.4.9's in-memory stamp it survives the fresh coordinator that
+# every setup attempt builds — the 29 Dec 07:43 log showed sign-ins
+# being retried at 5/10/20-second intervals despite the backoff.
+LOGIN_BACKOFF_SECONDS = 1800
 
 _ID_KEYS = ("deviceId", "id", "deviceSn", "sn", "deviceNo")
 
@@ -74,12 +84,89 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         self.mqtt_error: str | None = None
         self.mqtt_client: UbpetMqttClient | None = None
         self._bound_once = False
-        # Diagnostics (0.4.9): what the last poll did, and patience
-        # after a failed sign-in so a bad night is not spent
-        # hammering the platform's login endpoint every 5 minutes.
+        # Diagnostics (0.4.9): what the last poll did. Sign-in
+        # patience lives in the entry data (0.5.1, see _login).
         self.last_error: str | None = None
         self.last_success: str | None = None
-        self._last_login_failure = 0.0
+
+    def _login_backoff_active(self) -> bool:
+        """True while a recent sign-in failure is still cooling off.
+
+        The stamp is read from the entry data (0.5.1), so it holds
+        across setup retries and restarts.
+        """
+        try:
+            stamp = float(
+                self.config_entry.data.get(CONF_LAST_LOGIN_FAILURE) or 0
+            )
+        except (TypeError, ValueError):
+            stamp = 0.0
+        return time.time() - stamp < LOGIN_BACKOFF_SECONDS
+
+    def _stamp_login_failure(self) -> None:
+        data = dict(self.config_entry.data)
+        data[CONF_LAST_LOGIN_FAILURE] = time.time()
+        self.hass.config_entries.async_update_entry(
+            self.config_entry, data=data
+        )
+
+    def _clear_login_failure(self) -> None:
+        data = dict(self.config_entry.data)
+        changed = False
+        for key in (CONF_LAST_LOGIN_FAILURE, CONF_DENIED_CLIENT_ID):
+            if key in data:
+                del data[key]
+                changed = True
+        if changed:
+            self.hass.config_entries.async_update_entry(
+                self.config_entry, data=data
+            )
+
+    async def _login(self, domain: str) -> None:
+        """Full password sign-in, with one client-identity rotation.
+
+        Since 29 Dec 07:43 the platform refuses even a fresh
+        password sign-in from this integration's stored client id
+        ("Access denied" on the sign-in call itself, answered
+        instantly, while the phone app signs in fine on the same
+        password) — the likely residue of the overnight session
+        fight and reconnect storm. The app generates its client id
+        per install; ours has been stable since setup. So on the
+        first refusal of the current identity, rotate once to a
+        fresh client id and retry; if the fresh identity is refused
+        too, record it and do not rotate again until a sign-in has
+        succeeded (retries are governed by the persistent backoff).
+        """
+        entry = self.config_entry
+        email = entry.data[CONF_EMAIL]
+        password = entry.data[CONF_PASSWORD]
+        area = entry.data[CONF_AREA]
+        try:
+            await self.client.login(domain, email, password, area)
+        except UcspError:
+            if entry.data.get(CONF_DENIED_CLIENT_ID) == self.client.client_id:
+                raise
+            old_id = self.client.client_id
+            new_id = str(uuid.uuid4())
+            data = dict(entry.data)
+            data[CONF_CLIENT_ID] = new_id
+            data[CONF_DENIED_CLIENT_ID] = old_id
+            self.hass.config_entries.async_update_entry(entry, data=data)
+            self.client.client_id = new_id
+            _LOGGER.warning(
+                "UBPet sign-in denied for the stored client identity; "
+                "rotated to a fresh client identity and retrying once"
+            )
+            try:
+                await self.client.login(domain, email, password, area)
+            except UcspError:
+                data = dict(entry.data)
+                data[CONF_DENIED_CLIENT_ID] = new_id
+                self.hass.config_entries.async_update_entry(
+                    entry, data=data
+                )
+                raise
+        self._clear_login_failure()
 
     async def _async_update_data(self) -> Any:
         """Record the outcome of each poll for diagnostics (0.4.9)."""
@@ -114,20 +201,15 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
             await self.client.refresh(domain)
             devices = await self.client.get_devices(domain)
         except UcspError:
-            if time.monotonic() - self._last_login_failure < 1800:
+            if self._login_backoff_active():
                 # A sign-in failed within the last 30 minutes; do
-                # not keep poking the login endpoint on every
-                # 5-minute poll (0.4.9).
+                # not keep poking the login endpoint (0.4.9, made
+                # persistent in 0.5.1).
                 raise UpdateFailed(
                     "UBPet sign-in recently failed; backing off"
                 ) from None
             try:
-                await self.client.login(
-                    domain,
-                    self.config_entry.data[CONF_EMAIL],
-                    self.config_entry.data[CONF_PASSWORD],
-                    self.config_entry.data[CONF_AREA],
-                )
+                await self._login(domain)
                 devices = await self.client.get_devices(domain)
             except UcspError as err:
                 # Deliberately NOT ConfigEntryAuthFailed (0.4.9):
@@ -135,9 +217,10 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
                 # a permanent reauth state and stopped all polling
                 # until a human intervened — a transient platform
                 # refusal must stay a retryable UpdateFailed.
-                self._last_login_failure = time.monotonic()
+                self._stamp_login_failure()
                 raise UpdateFailed(str(err)) from err
 
+        self._clear_login_failure()
         self._save_tokens()
         await self._rebind_mqtt(domain)
         return devices
@@ -170,17 +253,12 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         and deliberate.
         """
         try:
-            await self.client.login(
-                domain,
-                self.config_entry.data[CONF_EMAIL],
-                self.config_entry.data[CONF_PASSWORD],
-                self.config_entry.data[CONF_AREA],
-            )
+            await self._login(domain)
             self._save_tokens()
         except UcspError as err:
             # Fall through and try the broker-credential fetch with
             # whatever session we already hold.
-            self._last_login_failure = time.monotonic()
+            self._stamp_login_failure()
             _LOGGER.warning("UBPet fresh sign-in for re-bind failed: %s", err)
         try:
             info = await self.client.mqtt_login(domain)
