@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -12,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import UcspAuthError, UcspClient, UcspError
 from .const import (
@@ -72,8 +74,25 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         self.mqtt_error: str | None = None
         self.mqtt_client: UbpetMqttClient | None = None
         self._bound_once = False
+        # Diagnostics (0.4.9): what the last poll did, and patience
+        # after a failed sign-in so a bad night is not spent
+        # hammering the platform's login endpoint every 5 minutes.
+        self.last_error: str | None = None
+        self.last_success: str | None = None
+        self._last_login_failure = 0.0
 
     async def _async_update_data(self) -> Any:
+        """Record the outcome of each poll for diagnostics (0.4.9)."""
+        try:
+            result = await self._update_data()
+        except Exception as err:  # noqa: BLE001 - recorded, then raised
+            self.last_error = f"{type(err).__name__}: {err}"
+            raise
+        self.last_error = None
+        self.last_success = dt_util.utcnow().isoformat()
+        return result
+
+    async def _update_data(self) -> Any:
         domain = self.config_entry.data[CONF_DOMAIN_URL]
         try:
             devices = await self.client.get_devices(domain)
@@ -95,6 +114,13 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
             await self.client.refresh(domain)
             devices = await self.client.get_devices(domain)
         except UcspError:
+            if time.monotonic() - self._last_login_failure < 1800:
+                # A sign-in failed within the last 30 minutes; do
+                # not keep poking the login endpoint on every
+                # 5-minute poll (0.4.9).
+                raise UpdateFailed(
+                    "UBPet sign-in recently failed; backing off"
+                ) from None
             try:
                 await self.client.login(
                     domain,
@@ -103,9 +129,13 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
                     self.config_entry.data[CONF_AREA],
                 )
                 devices = await self.client.get_devices(domain)
-            except UcspAuthError as err:
-                raise ConfigEntryAuthFailed(str(err)) from err
             except UcspError as err:
+                # Deliberately NOT ConfigEntryAuthFailed (0.4.9):
+                # on 29 Dec at 02:21 a failed sign-in escalated to
+                # a permanent reauth state and stopped all polling
+                # until a human intervened — a transient platform
+                # refusal must stay a retryable UpdateFailed.
+                self._last_login_failure = time.monotonic()
                 raise UpdateFailed(str(err)) from err
 
         self._save_tokens()
@@ -150,6 +180,7 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         except UcspError as err:
             # Fall through and try the broker-credential fetch with
             # whatever session we already hold.
+            self._last_login_failure = time.monotonic()
             _LOGGER.warning("UBPet fresh sign-in for re-bind failed: %s", err)
         try:
             info = await self.client.mqtt_login(domain)

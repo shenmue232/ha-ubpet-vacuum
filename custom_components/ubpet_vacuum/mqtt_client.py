@@ -155,6 +155,10 @@ class UbpetMqttClient:
         self.state: dict[tuple[int, int, int], Any] = {}
         self.connected = False
         self.last_error: str | None = None
+        # Per-topic subscription outcome (granted QoS, 128 = refused,
+        # None = no SUBACK seen yet), for diagnostics (0.4.9).
+        self.subscriptions: dict[str, int | None] = {}
+        self._pending_subs: list[str] = []
         self._has_state = False
         self._map_id: str | None = None
 
@@ -298,6 +302,8 @@ class UbpetMqttClient:
                 summary[key] = f"<{len(value)} bytes>"
             else:
                 summary[key] = value
+        for topic, granted in self.subscriptions.items():
+            summary[f"sub:{topic}"] = granted
         return summary
 
     # -- paho callbacks (network thread) ---------------------------------
@@ -324,6 +330,8 @@ class UbpetMqttClient:
             # subscriptions but delivered nothing to them, live
             # through whole cleans — the app's QoS 1 is the one
             # wire-level difference in the whole stack.
+            self._pending_subs.append(topic)
+            self.subscriptions[topic] = None
             client.subscribe(topic, qos=1)
             _LOGGER.debug("UBPet MQTT subscribed to %s", topic)
         self._send_initial_reads()
@@ -334,8 +342,12 @@ class UbpetMqttClient:
     ) -> None:
         # DIAGNOSTIC (0.4.3): a granted QoS of 128 means the broker
         # refused that subscription (e.g. an ACL rule), which paho
-        # otherwise swallows silently.
+        # otherwise swallows silently. Since 0.4.9 the outcome is
+        # also recorded per topic for the diagnostics download.
         for qos in granted_qos:
+            topic = self._pending_subs.pop(0) if self._pending_subs else None
+            if topic is not None:
+                self.subscriptions[topic] = qos
             if qos == 128:
                 _LOGGER.warning(
                     "UBPet MQTT subscription REFUSED by broker (mid=%s)", mid

@@ -31,6 +31,10 @@ async def async_get_config_entry_diagnostics(
         "devices": async_redact_data(coordinator.data, TO_REDACT),
         "mqtt_info": async_redact_data(coordinator.mqtt_info, TO_REDACT),
         "mqtt_error": coordinator.mqtt_error,
+        "coordinator": {
+            "last_error": coordinator.last_error,
+            "last_success": coordinator.last_success,
+        },
         "mqtt_connected": client.connected if client is not None else False,
         "mqtt_state": async_redact_data(
             client.diagnostics_state() if client is not None else {},
