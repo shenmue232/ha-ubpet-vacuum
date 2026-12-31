@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import uuid
 from typing import Any
 
 import voluptuous as vol
@@ -12,7 +11,7 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import UcspAuthError, UcspClient, UcspError
+from .api import new_client_id, UcspAuthError, UcspClient, UcspError
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_AREA,
@@ -52,7 +51,7 @@ class UbpetVacuumConfigFlow(ConfigFlow, domain=DOMAIN):
             self._abort_if_unique_id_configured()
 
             client = UcspClient(
-                async_get_clientsession(self.hass), str(uuid.uuid4())
+                async_get_clientsession(self.hass), new_client_id()
             )
             try:
                 domain = await client.get_area_domain(area)

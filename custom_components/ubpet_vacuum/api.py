@@ -40,6 +40,25 @@ def _md5(text: str) -> str:
     return hashlib.md5(text.encode()).hexdigest()
 
 
+def new_client_id() -> str:
+    """Generate a client id in the app's format (0.5.2).
+
+    The app's X-UBT-ClientId is MD5hex(ANDROID_ID): 32 lowercase hex
+    chars, stable per install. Earlier builds used a dashed UUID,
+    which no real app install ever sends — format alone marked the
+    integration as a non-app client (APK investigation, 31 Dec 2026).
+    """
+    return _md5(uuid.uuid4().hex)
+
+
+def is_app_format_client_id(client_id: str) -> bool:
+    """True if the id matches the app's MD5-hex format."""
+    return (
+        len(client_id) == 32
+        and all(c in "0123456789abcdef" for c in client_id)
+    )
+
+
 class UcspError(Exception):
     """Error returned by the UCSP API."""
 
@@ -71,8 +90,12 @@ class UcspClient:
             "X-UBT-AppId": APP_ID,
             "X-UBT-ClientId": self.client_id,
             "X-UBT-Sign": f"{sign} {ts} {nonce} v2",
-            "X-UBT-Language": "en",
-            "Content-Type": "application/json",
+            "X-UBT-Language": "en-GB",
+            "Content-Type": "application/json; charset=UTF-8",
+            # Match the app's OkHttp defaults (0.5.2); aiohttp's own
+            # User-Agent marked every request as non-app.
+            "User-Agent": "okhttp/4.10.0",
+            "Accept-Encoding": "gzip",
         }
         if authorized and self.access_token:
             headers["Authorization"] = self.access_token

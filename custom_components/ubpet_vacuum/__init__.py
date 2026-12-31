@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import time
-import uuid
 from datetime import timedelta
 from typing import Any
 
@@ -16,7 +15,13 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .api import UcspAuthError, UcspClient, UcspError
+from .api import (
+    UcspAuthError,
+    UcspClient,
+    UcspError,
+    is_app_format_client_id,
+    new_client_id,
+)
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_AREA,
@@ -123,49 +128,20 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
             )
 
     async def _login(self, domain: str) -> None:
-        """Full password sign-in, with one client-identity rotation.
+        """Full password sign-in: exactly one attempt (0.5.2).
 
-        Since 29 Dec 07:43 the platform refuses even a fresh
-        password sign-in from this integration's stored client id
-        ("Access denied" on the sign-in call itself, answered
-        instantly, while the phone app signs in fine on the same
-        password) — the likely residue of the overnight session
-        fight and reconnect storm. The app generates its client id
-        per install; ours has been stable since setup. So on the
-        first refusal of the current identity, rotate once to a
-        fresh client id and retry; if the fresh identity is refused
-        too, record it and do not rotate again until a sign-in has
-        succeeded (retries are governed by the persistent backoff).
+        The 0.5.1 rotate-and-retry is removed. The APK investigation
+        (31 Dec 2026) showed the app's client id is MD5-hex, stable
+        per install, and never rotates; our dashed UUIDs and
+        rotation marked us as a non-app client. Setup migrates a
+        legacy id to app format once; after that the identity is
+        stable and a refusal is left to the persistent backoff.
         """
         entry = self.config_entry
         email = entry.data[CONF_EMAIL]
         password = entry.data[CONF_PASSWORD]
         area = entry.data[CONF_AREA]
-        try:
-            await self.client.login(domain, email, password, area)
-        except UcspError:
-            if entry.data.get(CONF_DENIED_CLIENT_ID) == self.client.client_id:
-                raise
-            old_id = self.client.client_id
-            new_id = str(uuid.uuid4())
-            data = dict(entry.data)
-            data[CONF_CLIENT_ID] = new_id
-            data[CONF_DENIED_CLIENT_ID] = old_id
-            self.hass.config_entries.async_update_entry(entry, data=data)
-            self.client.client_id = new_id
-            _LOGGER.warning(
-                "UBPet sign-in denied for the stored client identity; "
-                "rotated to a fresh client identity and retrying once"
-            )
-            try:
-                await self.client.login(domain, email, password, area)
-            except UcspError:
-                data = dict(entry.data)
-                data[CONF_DENIED_CLIENT_ID] = new_id
-                self.hass.config_entries.async_update_entry(
-                    entry, data=data
-                )
-                raise
+        await self.client.login(domain, email, password, area)
         self._clear_login_failure()
 
     async def _async_update_data(self) -> Any:
@@ -379,9 +355,20 @@ def _ensure_mqtt_client(
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up UBPet Vacuum from a config entry."""
-    client = UcspClient(
-        async_get_clientsession(hass), entry.data[CONF_CLIENT_ID]
-    )
+    client_id = entry.data[CONF_CLIENT_ID]
+    if not is_app_format_client_id(client_id):
+        # One-time migration (0.5.2): replace the legacy dashed-UUID
+        # identity with the app's MD5-hex format, then keep it stable.
+        client_id = new_client_id()
+        data = dict(entry.data)
+        data[CONF_CLIENT_ID] = client_id
+        data.pop(CONF_DENIED_CLIENT_ID, None)
+        data.pop(CONF_LAST_LOGIN_FAILURE, None)
+        hass.config_entries.async_update_entry(entry, data=data)
+        _LOGGER.warning(
+            "UBPet client identity migrated to app format (0.5.2)"
+        )
+    client = UcspClient(async_get_clientsession(hass), client_id)
     client.access_token = entry.data.get(CONF_ACCESS_TOKEN)
     client.refresh_token = entry.data.get(CONF_REFRESH_TOKEN)
 
