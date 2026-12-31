@@ -193,6 +193,42 @@ class UcspClient:
             self.user = data.get("userDTO")
         return data
 
+    async def report_presence(self, domain: str) -> None:
+        """Post-login housekeeping the app does on its main screen (0.5.3).
+
+        The app fires these as parallel coroutines when the main
+        screen loads, around device-list/mqtt-login: PUT
+        user/app-version {"appVersion": "1.11.4"}, PUT
+        push-center user-client/language (no body) and PUT
+        push-center client-screen/1 (foreground presence, re-sent
+        on a 3s timer while foregrounded). We send each once after
+        sign-in, before mqtt-login, fire-and-forget: MQTT routing
+        may be registered by this presence sequence rather than by
+        sign-in alone (31 Dec 2026: sign-in fixed, MQTT still
+        silent). Push bind is skipped — it needs an Alibaba ACCS
+        device id we do not have and should not fake.
+        """
+        calls = (
+            ("PUT", f"{domain}{USERCENTER}/user/app-version",
+             {"appVersion": "1.11.4"}),
+            ("PUT", f"{domain}/push-center/v1/user-client/language", None),
+            ("PUT", f"{domain}/push-center/v1/client-screen/1", None),
+        )
+        for method, url, body in calls:
+            try:
+                result = await self._raw_request(
+                    method, url, authorized=True,
+                    send_json=body is not None, json_body=body,
+                )
+                _LOGGER.info(
+                    "UBPet presence %s -> http=%s code=%s %s",
+                    url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1],
+                    result.get("http_status"), result.get("code"),
+                    result.get("message") or result.get("error") or "",
+                )
+            except Exception:  # noqa: BLE001 - housekeeping never fails login
+                _LOGGER.debug("UBPet presence call failed", exc_info=True)
+
     async def refresh(self, domain: str) -> dict[str, Any]:
         """Exchange the refresh token for a new token pair."""
         if not self.refresh_token:

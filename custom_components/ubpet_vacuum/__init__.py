@@ -142,6 +142,7 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         password = entry.data[CONF_PASSWORD]
         area = entry.data[CONF_AREA]
         await self.client.login(domain, email, password, area)
+        await self.client.report_presence(domain)
         self._clear_login_failure()
 
     async def _async_update_data(self) -> Any:
