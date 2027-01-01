@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import (
     CONF_ACCESS_TOKEN,
+    CONF_APP_TLS_SHAPE,
     CONF_CLIENT_ID,
     CONF_DENIED_CLIENT_ID,
     CONF_HTTP_CLIENT_ID,
@@ -63,6 +64,10 @@ async def async_get_config_entry_diagnostics(
             ),
             "push_device_id_override": bool(
                 entry.options.get(CONF_PUSH_DEVICE_ID)
+            ),
+            # App TLS shape (0.5.7): boolean only.
+            "app_tls_shape": bool(
+                entry.options.get(CONF_APP_TLS_SHAPE)
             ),
             "login_backoff_active": coordinator._login_backoff_active(),
         },

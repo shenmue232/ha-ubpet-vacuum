@@ -26,6 +26,7 @@ from .api import (
 )
 from .const import (
     CONF_ACCESS_TOKEN,
+    CONF_APP_TLS_SHAPE,
     CONF_AREA,
     CONF_CLIENT_ID,
     CONF_DOMAIN_URL,
@@ -112,7 +113,7 @@ class UbpetVacuumConfigFlow(ConfigFlow, domain=DOMAIN):
 
 def _clean_identity_options(
     user_input: dict[str, Any],
-) -> tuple[dict[str, str], dict[str, str]]:
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Validate optional identity overrides (0.5.6).
 
     Returns (options, errors). Blank fields are dropped (removing
@@ -120,7 +121,7 @@ def _clean_identity_options(
     provided value must be exactly 32 lowercase hex chars, the
     app's format for both ids.
     """
-    options: dict[str, str] = {}
+    options: dict[str, Any] = {}
     errors: dict[str, str] = {}
     for key in (CONF_HTTP_CLIENT_ID, CONF_PUSH_DEVICE_ID):
         value = str(user_input.get(key) or "").strip()
@@ -130,11 +131,15 @@ def _clean_identity_options(
             errors[key] = "invalid_identity"
         else:
             options[key] = value
+    # App TLS shape (0.5.7): stored only when on, so the default
+    # (off, secure TLS) is also the absent-option state.
+    if user_input.get(CONF_APP_TLS_SHAPE):
+        options[CONF_APP_TLS_SHAPE] = True
     return options, errors
 
 
 class UbpetVacuumOptionsFlow(OptionsFlow):
-    """Options: genuine phone identity overrides (0.5.6)."""
+    """Options: identity overrides (0.5.6) + app TLS shape (0.5.7)."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -156,6 +161,10 @@ class UbpetVacuumOptionsFlow(OptionsFlow):
                     CONF_PUSH_DEVICE_ID,
                     default=current.get(CONF_PUSH_DEVICE_ID, ""),
                 ): str,
+                vol.Optional(
+                    CONF_APP_TLS_SHAPE,
+                    default=bool(current.get(CONF_APP_TLS_SHAPE)),
+                ): bool,
             }
         )
         return self.async_show_form(

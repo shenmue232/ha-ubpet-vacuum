@@ -24,6 +24,7 @@ from .api import (
 )
 from .const import (
     CONF_ACCESS_TOKEN,
+    CONF_APP_TLS_SHAPE,
     CONF_AREA,
     CONF_CLIENT_ID,
     CONF_DENIED_CLIENT_ID,
@@ -357,6 +358,8 @@ def _ensure_mqtt_client(
         client_id=mqtt_client_id,
         credential_refresher=_refresh_credentials,
         on_update=_notify,
+        # App TLS shape (0.5.7), default off.
+        app_tls_shape=bool(entry.options.get(CONF_APP_TLS_SHAPE)),
     )
     coordinator.mqtt_client = client
     client.connect()

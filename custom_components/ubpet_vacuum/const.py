@@ -20,6 +20,11 @@ CONF_DENIED_CLIENT_ID = "denied_client_id"
 # option reverts to the generated/derived value.
 CONF_HTTP_CLIENT_ID = "http_client_id"
 CONF_PUSH_DEVICE_ID = "push_device_id"
+# Optional app TLS shape (0.5.7), default OFF: MQTT TLS with no
+# hostname verification and no SNI, mimicking the app's Conscrypt
+# setup (APK dig 1 Jan 2027 item 4). Certificate chain is still
+# verified against system CAs. Diagnostic/elimination test only.
+CONF_APP_TLS_SHAPE = "app_tls_shape"
 
 DEFAULT_AREA = "GB"
 

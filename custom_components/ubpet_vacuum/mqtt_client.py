@@ -122,6 +122,55 @@ def _parse_broker_url(mqtt_url: str) -> tuple[str, int, bool]:
     return host, port, use_tls
 
 
+class _NoSniSSLContext(ssl.SSLContext):
+    """SSLContext that never sends SNI (0.5.7, app TLS shape).
+
+    paho passes ``server_hostname=self._host`` to wrap_socket, and
+    its tls_insecure_set only disables hostname checking — SNI is
+    still sent (APK dig 1 Jan 2027 item 4). The app's Conscrypt
+    setup sends no explicit SNI and does no hostname verification.
+    Dropping server_hostname here removes the SNI extension from
+    the ClientHello. Certificate chain verification is unaffected.
+    """
+
+    def wrap_socket(  # type: ignore[override]
+        self,
+        sock: Any,
+        server_side: bool = False,
+        do_handshake_on_connect: bool = True,
+        suppress_ragged_eofs: bool = True,
+        server_hostname: str | None = None,
+        session: Any = None,
+    ) -> ssl.SSLSocket:
+        return super().wrap_socket(
+            sock,
+            server_side=server_side,
+            do_handshake_on_connect=do_handshake_on_connect,
+            suppress_ragged_eofs=suppress_ragged_eofs,
+            server_hostname=None,
+            session=session,
+        )
+
+
+def _make_app_tls_context() -> ssl.SSLContext:
+    """Build the app-shaped TLS context (0.5.7, option-gated).
+
+    Mirrors what the APK controls: default trust manager (system
+    CAs, CERT_REQUIRED), no hostname verification, no SNI, no ALPN
+    (none is set). Cipher order is left at OpenSSL defaults — the
+    dig recovered no cipher list from the app, and Python/OpenSSL
+    cannot reproduce Conscrypt's ClientHello (JA3/JA4) exactly.
+    """
+    context = _NoSniSSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    # PROTOCOL_TLS_CLIENT enables hostname checking; the app does
+    # none. Order matters: check_hostname must be off before
+    # verify_mode can stay CERT_REQUIRED without a hostname.
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_default_certs()
+    return context
+
+
 class UbpetMqttClient:
     """Owns the broker connection and the decoded state of one vacuum."""
 
@@ -136,6 +185,7 @@ class UbpetMqttClient:
         client_id: str,
         credential_refresher: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         on_update: Callable[[], None] | None = None,
+        app_tls_shape: bool = False,
     ) -> None:
         """Initialise (does not connect; call connect()).
 
@@ -153,6 +203,9 @@ class UbpetMqttClient:
         self._client_id = client_id
         self._credential_refresher = credential_refresher
         self._on_update = on_update
+        # 0.5.7: app-shaped TLS (no hostname check, no SNI),
+        # option-gated, default off — see _make_app_tls_context.
+        self._app_tls_shape = app_tls_shape
 
         self._mqtt_info = mqtt_info
         self._host, self._port, self._tls = _parse_broker_url(
@@ -214,6 +267,17 @@ class UbpetMqttClient:
 
     # -- lifecycle ------------------------------------------------------
 
+    def _apply_tls(self, client: mqtt.Client) -> None:
+        """Configure broker TLS, honouring the app-shape option."""
+        if self._app_tls_shape:
+            _LOGGER.info(
+                "UBPet MQTT using app TLS shape (no hostname "
+                "verification, no SNI; chain still verified)"
+            )
+            client.tls_set_context(_make_app_tls_context())
+        else:
+            client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
+
     def connect(self) -> None:
         """Create the paho client and connect (non-blocking).
 
@@ -229,7 +293,7 @@ class UbpetMqttClient:
         client.on_message = self._on_message
         client.on_subscribe = self._on_subscribe
         if self._tls:
-            client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
+            self._apply_tls(client)
         client.username_pw_set(
             str(self._mqtt_info.get("username", "")),
             str(self._mqtt_info.get("password", "")),
@@ -652,7 +716,7 @@ class UbpetMqttClient:
             if (host, port, tls) != (self._host, self._port, self._tls):
                 self._host, self._port, self._tls = host, port, tls
                 if tls:
-                    self._client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
+                    self._apply_tls(self._client)
                 self._client.disconnect()
                 self._client.connect_async(host, port, keepalive=60)
             else:
