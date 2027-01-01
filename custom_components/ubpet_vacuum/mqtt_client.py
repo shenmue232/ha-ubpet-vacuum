@@ -21,6 +21,7 @@ safe to call from the Home Assistant event loop.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import ssl
@@ -33,6 +34,7 @@ from urllib.parse import urlparse
 import paho.mqtt.client as mqtt
 
 from . import proto
+from .const import APP_ID
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -222,7 +224,14 @@ class UbpetMqttClient:
         # 0.5.5: one batched SUBSCRIBE packet (app shape, APK dig
         # 1 Jan 2027 item 2); initial reads wait for its SUBACK.
         self._pending_sub_mid: int | None = None
+        # 0.5.8: app sends QoS0 pair as one packet then four single
+        # QoS1 packets (instrumented log 1 Jan 2027: 5 SUBACKs for
+        # 6 topics); reads wait for all of them.
+        self._pending_sub_mids: set[int] = set()
         self._initial_reads_pending = False
+        # Device online flag from the onoffline topic (0.5.8);
+        # None until a parseable payload arrives.
+        self.device_online: bool | None = None
         self._has_state = False
         self._map_id: str | None = None
 
@@ -249,20 +258,24 @@ class UbpetMqttClient:
             "/shadow/property/get"
         )
 
-    def _subscribe_topics(self) -> list[str]:
+    def _subscribe_topics(self) -> list[tuple[str, int]]:
+        """App subscribe set/order (instrumented log, 1 Jan 2027).
+
+        QoS 0 customer-service + onoffline register before CONNECT
+        and flush first; then four QoS 1 topics. No upload/reply:
+        the app never subscribes it, and nothing in our code waits
+        on replies there (invoke/status responses arrive on the
+        report topics), so dropping it loses nothing.
+        """
         base = f"/{self._product_key}/{self._device_id}"
         return [
-            # The three report topics the app subscribes to (report §1).
-            f"{base}/thing/property/post",
-            f"{base}/+/+/+/thing/property/post",
-            f"{base}/+/+/+/thing/event/post",
-            # Reply topics: the app auto-subscribes just before each
-            # send; subscribing for the life of the connection is the
-            # simpler equivalent.
-            f"{base}/{self._user_id}/upload/reply",
-            f"{base}/{self._user_id}/shadow/property/get_reply",
-            # NOTE: a broad "/{productKey}/#" catch-all was tried in
-            # 0.4.3; the broker refuses it (SUBACK 128), so it is gone.
+            (f"customer-service/public-notice/user/{APP_ID}/{self._user_id}", 0),
+            (f"{base}/onoffline", 0),
+            (f"{base}/thing/property/post", 1),
+            (f"{base}/+/+/+/thing/property/post", 1),
+            (f"{base}/+/+/+/thing/event/post", 1),
+            (f"{base}/{self._user_id}/shadow/property/get_reply", 1),
+            # NOTE: broad "/{productKey}/#" refused (SUBACK 128, 0.4.3).
         ]
 
     # -- lifecycle ------------------------------------------------------
@@ -377,6 +390,7 @@ class UbpetMqttClient:
                 summary[key] = f"<{len(value)} bytes>"
             else:
                 summary[key] = value
+        summary["device_online"] = self.device_online
         for topic, granted in self.subscriptions.items():
             summary[f"sub:{topic}"] = granted
         return summary
@@ -407,28 +421,32 @@ class UbpetMqttClient:
         # into a single subscribe call and hold the initial reads
         # until the SUBACK for that packet arrives (_on_subscribe).
         topics = self._subscribe_topics()
-        self._pending_subs = list(topics)
-        for topic in topics:
+        self._pending_subs = [topic for topic, _ in topics]
+        for topic, _ in topics:
             self.subscriptions[topic] = None
-        result, mid = client.subscribe([(topic, 1) for topic in topics])
-        if result == mqtt.MQTT_ERR_SUCCESS:
-            self._pending_sub_mid = mid
+        # 0.5.8 packet shape: QoS0 pair in one SUBSCRIBE, then each
+        # QoS1 topic in its own packet, app order. Reads gated on
+        # every SUBACK (60s re-read loop is the fallback).
+        packets = [topics[:2]] + [[t] for t in topics[2:]]
+        self._pending_sub_mids = set()
+        failed = False
+        for packet in packets:
+            result, mid = client.subscribe(packet)
+            if result == mqtt.MQTT_ERR_SUCCESS:
+                self._pending_sub_mids.add(mid)
+            else:
+                failed = True
+                _LOGGER.warning(
+                    "UBPet MQTT subscribe packet failed locally (rc=%s)", result
+                )
+        self._pending_sub_mid = None
+        if self._pending_sub_mids and not failed:
             self._initial_reads_pending = True
             _LOGGER.debug(
-                "UBPet MQTT batched subscribe sent (mid=%s, %d topics)",
-                mid,
-                len(topics),
+                "UBPet MQTT subscribes sent (%d packets, %d topics)",
+                len(packets), len(topics),
             )
         else:
-            # No SUBACK will follow a locally-failed subscribe;
-            # fall back to the pre-0.5.5 behaviour rather than
-            # never reading.
-            _LOGGER.warning(
-                "UBPet MQTT batched subscribe failed locally (rc=%s); "
-                "sending initial reads anyway",
-                result,
-            )
-            self._pending_sub_mid = None
             self._initial_reads_pending = False
             self._send_initial_reads()
         self._notify()
@@ -458,7 +476,8 @@ class UbpetMqttClient:
         # SUBSCRIBE is acknowledged (even if a topic was refused —
         # the reply topics may still be granted, and the 60 s
         # re-read loop keeps retrying regardless).
-        if self._initial_reads_pending and mid == self._pending_sub_mid:
+        self._pending_sub_mids.discard(mid)
+        if self._initial_reads_pending and not self._pending_sub_mids:
             self._pending_sub_mid = None
             self._initial_reads_pending = False
             _LOGGER.info(
@@ -474,6 +493,7 @@ class UbpetMqttClient:
         # A SUBACK for the old connection will never arrive;
         # reconnect re-subscribes and re-arms the gated reads.
         self._pending_sub_mid = None
+        self._pending_sub_mids = set()
         self._pending_subs = []
         self._initial_reads_pending = False
         if rc != 0 and not self._stopped:
@@ -503,6 +523,11 @@ class UbpetMqttClient:
     # -- message handling -------------------------------------------------
 
     def _handle_message(self, topic: str, payload: bytes) -> None:
+        if topic.endswith("/onoffline") or topic.startswith(
+            "customer-service/"
+        ):
+            self._handle_notice(topic, payload)
+            return
         message = proto.decode_interaction(payload)
         opcode = message["opcode"]
         body = message["payload"]
@@ -545,6 +570,49 @@ class UbpetMqttClient:
                 _LOGGER.warning("UBPet MQTT status response: %s", name)
         else:
             _LOGGER.debug("UBPet MQTT unhandled opcode %s", opcode)
+
+    def _handle_notice(self, topic: str, payload: bytes) -> None:
+        """onoffline / customer-service notice (0.5.8).
+
+        Payload format unknown (instrumented app received periodic
+        QoS2 publishes, topic not logged); log shape, and parse
+        online/offline if it is plain text or JSON.
+        """
+        text = payload.decode("utf-8", "replace").strip()
+        _LOGGER.info(
+            "UBPet MQTT notice on %s (%d bytes): %r",
+            topic, len(payload), text[:120],
+        )
+        online: bool | None = None
+        lowered = text.lower()
+        if lowered in ("online", "1", "true"):
+            online = True
+        elif lowered in ("offline", "0", "false"):
+            online = False
+        else:
+            try:
+                data = json.loads(text)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                for key in ("online", "isOnline", "status", "state"):
+                    value = data.get(key)
+                    if isinstance(value, bool):
+                        online = value
+                        break
+                    if isinstance(value, str) and value.lower() in (
+                        "online", "offline",
+                    ):
+                        online = value.lower() == "online"
+                        break
+                    if isinstance(value, int) and value in (0, 1):
+                        online = bool(value)
+                        break
+        if topic.endswith("/onoffline") and online is not None:
+            if online != self.device_online:
+                self.device_online = online
+                _LOGGER.info("UBPet device online=%s", online)
+                self._notify()
 
     def _store_attribute(self, report: dict[str, Any]) -> None:
         endpoint, cluster, attribute = report["path"]
