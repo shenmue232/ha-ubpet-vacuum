@@ -142,7 +142,8 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         password = entry.data[CONF_PASSWORD]
         area = entry.data[CONF_AREA]
         await self.client.login(domain, email, password, area)
-        await self.client.report_presence(domain)
+        # Presence housekeeping runs in _rebind_mqtt, after the
+        # mqtt_login, matching the app's captured order (0.5.4).
         self._clear_login_failure()
 
     async def _async_update_data(self) -> Any:
@@ -166,7 +167,7 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
                 # genuinely fresh sign-in (see _rebind_mqtt). Later
                 # polls take the quiet path — no auth churn.
                 self._bound_once = True
-                await self._rebind_mqtt(domain)
+                await self._rebind_mqtt(domain, devices)
             return devices
         except UcspAuthError:
             pass
@@ -199,10 +200,12 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
 
         self._clear_login_failure()
         self._save_tokens()
-        await self._rebind_mqtt(domain)
+        await self._rebind_mqtt(domain, devices)
         return devices
 
-    async def _rebind_mqtt(self, domain: str) -> None:
+    async def _rebind_mqtt(
+        self, domain: str, devices: Any = None
+    ) -> None:
         """Re-fetch MQTT credentials and restart the MQTT client.
 
         UBTECH's platform keeps a single active session per account
@@ -247,6 +250,14 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
             return
         self.mqtt_info = info
         self.mqtt_error = None
+        # App's captured post-sign-in sequence (0.5.4): push bind,
+        # app-version, client-screen/1, application-device/version
+        # — after mqtt_login, before the MQTT client (re)connects.
+        # Fire-and-forget inside report_presence.
+        device_list = _device_list(devices) or _device_list(self.data)
+        await self.client.report_presence(
+            domain, device_list[0] if device_list else None
+        )
         old_client = self.mqtt_client
         self.mqtt_client = None
         if old_client is not None:

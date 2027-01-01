@@ -25,7 +25,14 @@ from typing import Any
 
 import aiohttp
 
-from .const import APP_ID, APP_KEY, BOOTSTRAP_BASE, PASSWORD_SALT
+from .const import (
+    APP_ID,
+    APP_KEY,
+    APP_VERSION,
+    BOOTSTRAP_BASE,
+    PASSWORD_SALT,
+    PRODUCT_KEY,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -90,7 +97,9 @@ class UcspClient:
             "X-UBT-AppId": APP_ID,
             "X-UBT-ClientId": self.client_id,
             "X-UBT-Sign": f"{sign} {ts} {nonce} v2",
-            "X-UBT-Language": "en-GB",
+            # Captured app traffic (1 Jan 2027) sends plain "en",
+            # not "en-GB" as earlier builds guessed (0.5.4).
+            "X-UBT-Language": "en",
             "Content-Type": "application/json; charset=UTF-8",
             # Match the app's OkHttp defaults (0.5.2); aiohttp's own
             # User-Agent marked every request as non-app.
@@ -178,12 +187,14 @@ class UcspClient:
         self, domain: str, email: str, password: str, area: str
     ) -> dict[str, Any]:
         """Sign in with email + password and store the tokens."""
+        # Exactly the captured app body (1 Jan 2027): no areaCode
+        # field at all — earlier builds sent "areaCode": null,
+        # which no real app install sends (0.5.4).
         body = {
             "account": email,
             "accountType": 2,
-            "areaCode": None,
-            "password": _md5(password + PASSWORD_SALT),
             "area": area,
+            "password": _md5(password + PASSWORD_SALT),
         }
         data = await self._request(
             "POST", f"{domain}{USERCENTER}/users/login/password", json_body=body
@@ -193,26 +204,60 @@ class UcspClient:
             self.user = data.get("userDTO")
         return data
 
-    async def report_presence(self, domain: str) -> None:
-        """Post-login housekeeping the app does on its main screen (0.5.3).
+    @property
+    def push_device_id(self) -> str:
+        """Stable push device id in the app's format (0.5.4).
 
-        The app fires these as parallel coroutines when the main
-        screen loads, around device-list/mqtt-login: PUT
-        user/app-version {"appVersion": "1.11.4"}, PUT
-        push-center user-client/language (no body) and PUT
-        push-center client-screen/1 (foreground presence, re-sent
-        on a 3s timer while foregrounded). We send each once after
-        sign-in, before mqtt-login, fire-and-forget: MQTT routing
-        may be registered by this presence sequence rather than by
-        sign-in alone (31 Dec 2026: sign-in fixed, MQTT still
-        silent). Push bind is skipped — it needs an Alibaba ACCS
-        device id we do not have and should not fake.
+        The real app binds an Alibaba ACCS push device id (32
+        lowercase hex chars) that we cannot reproduce — it is
+        issued by Alibaba's push SDK to that phone install. We
+        send a format-matched id derived deterministically from
+        our stable client id, so it is the same on every sign-in
+        for a given install, exactly as the app's is.
         """
-        calls = (
+        return _md5(f"{self.client_id}:push")
+
+    async def report_presence(
+        self, domain: str, device: dict[str, Any] | None = None
+    ) -> None:
+        """Post-sign-in housekeeping, in the app's captured order (0.5.4).
+
+        Patched-APK capture, 1 Jan 2027: after login/password and
+        device-transport/mqtt/v1/login the app sends, in order:
+        POST push-center/v1/mobile-push/bind
+        {"clientType": "ANDROID", "pushDeviceId": "<32 hex>"},
+        PUT usercenter/v1/user/app-version {"appVersion": "1.11.4"},
+        (then session-task/devices reads), PUT
+        push-center/v1/client-screen/1, and POST
+        base-management/v1/application-device/version with the
+        device firmware/product key. Earlier builds skipped the
+        push bind entirely and sent a user-client/language call
+        the capture shows the app does not make; MQTT routing may
+        be registered by this sequence (sign-in fixed in 0.5.2,
+        MQTT still silent through 0.5.3). Called from
+        _rebind_mqtt after the fresh sign-in + mqtt_login, so the
+        relative order matches the capture. Fire-and-forget: each
+        result is logged, nothing here fails login or the update.
+        """
+        device = device or {}
+        calls: tuple[tuple[str, str, dict[str, Any] | None], ...] = (
+            ("POST", f"{domain}/push-center/v1/mobile-push/bind",
+             {"clientType": "ANDROID",
+              "pushDeviceId": self.push_device_id}),
             ("PUT", f"{domain}{USERCENTER}/user/app-version",
-             {"appVersion": "1.11.4"}),
-            ("PUT", f"{domain}/push-center/v1/user-client/language", None),
+             {"appVersion": APP_VERSION}),
             ("PUT", f"{domain}/push-center/v1/client-screen/1", None),
+            ("POST",
+             f"{domain}/base-management/v1/application-device/version",
+             {"appVersion": APP_VERSION,
+              "deviceVersionDTOList": [{
+                  "deviceVersion": str(
+                      device.get("firmwareVersion") or "1.10.5"
+                  ),
+                  "productKey": str(
+                      device.get("productKey") or PRODUCT_KEY
+                  ),
+              }]}),
         )
         for method, url, body in calls:
             try:
