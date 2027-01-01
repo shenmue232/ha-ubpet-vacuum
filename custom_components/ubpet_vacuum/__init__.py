@@ -28,7 +28,9 @@ from .const import (
     CONF_CLIENT_ID,
     CONF_DENIED_CLIENT_ID,
     CONF_DOMAIN_URL,
+    CONF_HTTP_CLIENT_ID,
     CONF_LAST_LOGIN_FAILURE,
+    CONF_PUSH_DEVICE_ID,
     CONF_REFRESH_TOKEN,
     DOMAIN,
     PRODUCT_KEY,
@@ -380,7 +382,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.warning(
             "UBPet client identity migrated to app format (0.5.2)"
         )
-    client = UcspClient(async_get_clientsession(hass), client_id)
+    # Genuine phone identity overrides (0.5.6): when set in the
+    # options flow, the phone's real X-UBT-ClientId and push id
+    # are used verbatim. The stored generated client_id above is
+    # left untouched, so clearing the options reverts cleanly.
+    http_client_id = str(entry.options.get(CONF_HTTP_CLIENT_ID) or "")
+    push_device_id = str(entry.options.get(CONF_PUSH_DEVICE_ID) or "")
+    if http_client_id and is_app_format_client_id(http_client_id):
+        client_id = http_client_id
+        _LOGGER.info("UBPet using genuine phone HTTP client id (option)")
+    if push_device_id and not is_app_format_client_id(push_device_id):
+        push_device_id = ""
+    if push_device_id:
+        _LOGGER.info("UBPet using genuine phone push id (option)")
+    client = UcspClient(
+        async_get_clientsession(hass),
+        client_id,
+        push_device_id_override=push_device_id or None,
+    )
     client.access_token = entry.data.get(CONF_ACCESS_TOKEN)
     client.refresh_token = entry.data.get(CONF_REFRESH_TOKEN)
 
@@ -394,6 +413,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator._save_tokens()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     _ensure_mqtt_client(hass, entry, coordinator)
     entry.async_on_unload(
         coordinator.async_add_listener(
@@ -402,6 +422,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
+
+
+async def _async_update_listener(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Reload the entry when options change (0.5.6 identity)."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

@@ -7,16 +7,30 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import new_client_id, UcspAuthError, UcspClient, UcspError
+from .api import (
+    is_app_format_client_id,
+    new_client_id,
+    UcspAuthError,
+    UcspClient,
+    UcspError,
+)
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_AREA,
     CONF_CLIENT_ID,
     CONF_DOMAIN_URL,
+    CONF_HTTP_CLIENT_ID,
+    CONF_PUSH_DEVICE_ID,
     CONF_REFRESH_TOKEN,
     DEFAULT_AREA,
     DOMAIN,
@@ -37,6 +51,14 @@ class UbpetVacuumConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for UBPet Vacuum."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: ConfigEntry,
+    ) -> UbpetVacuumOptionsFlow:
+        """Return the options flow handler."""
+        return UbpetVacuumOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -85,4 +107,57 @@ class UbpetVacuumConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="user", data_schema=STEP_USER_SCHEMA, errors=errors
+        )
+
+
+def _clean_identity_options(
+    user_input: dict[str, Any],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Validate optional identity overrides (0.5.6).
+
+    Returns (options, errors). Blank fields are dropped (removing
+    an option reverts to the generated/derived identity); a
+    provided value must be exactly 32 lowercase hex chars, the
+    app's format for both ids.
+    """
+    options: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    for key in (CONF_HTTP_CLIENT_ID, CONF_PUSH_DEVICE_ID):
+        value = str(user_input.get(key) or "").strip()
+        if not value:
+            continue
+        if not is_app_format_client_id(value):
+            errors[key] = "invalid_identity"
+        else:
+            options[key] = value
+    return options, errors
+
+
+class UbpetVacuumOptionsFlow(OptionsFlow):
+    """Options: genuine phone identity overrides (0.5.6)."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the identity options step."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            options, errors = _clean_identity_options(user_input)
+            if not errors:
+                return self.async_create_entry(title="", data=options)
+        current = self.config_entry.options
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_HTTP_CLIENT_ID,
+                    default=current.get(CONF_HTTP_CLIENT_ID, ""),
+                ): str,
+                vol.Optional(
+                    CONF_PUSH_DEVICE_ID,
+                    default=current.get(CONF_PUSH_DEVICE_ID, ""),
+                ): str,
+            }
+        )
+        return self.async_show_form(
+            step_id="init", data_schema=schema, errors=errors
         )

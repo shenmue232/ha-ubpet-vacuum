@@ -13,6 +13,8 @@ from .const import (
     CONF_ACCESS_TOKEN,
     CONF_CLIENT_ID,
     CONF_DENIED_CLIENT_ID,
+    CONF_HTTP_CLIENT_ID,
+    CONF_PUSH_DEVICE_ID,
     CONF_REFRESH_TOKEN,
     DOMAIN,
 )
@@ -22,7 +24,12 @@ TO_REDACT = {
     CONF_EMAIL,
     CONF_ACCESS_TOKEN,
     CONF_REFRESH_TOKEN,
+    CONF_CLIENT_ID,
+    CONF_DENIED_CLIENT_ID,
+    CONF_HTTP_CLIENT_ID,
+    CONF_PUSH_DEVICE_ID,
     "password",
+    "pushDeviceId",
 }
 
 
@@ -34,17 +41,29 @@ async def async_get_config_entry_diagnostics(
     client = coordinator.mqtt_client
     return {
         "entry_data": async_redact_data(dict(entry.data), TO_REDACT),
+        "entry_options": async_redact_data(
+            dict(entry.options), TO_REDACT
+        ),
         "devices": async_redact_data(coordinator.data, TO_REDACT),
         "mqtt_info": async_redact_data(coordinator.mqtt_info, TO_REDACT),
         "mqtt_error": coordinator.mqtt_error,
         "coordinator": {
             "last_error": coordinator.last_error,
             "last_success": coordinator.last_success,
-            # Sign-in refusal state (0.5.1): which client identity
-            # is in use, whether one was already refused, and
-            # whether the persistent sign-in backoff is active.
-            "client_id": entry.data.get(CONF_CLIENT_ID),
-            "denied_client_id": entry.data.get(CONF_DENIED_CLIENT_ID),
+            # Sign-in refusal state (0.5.1) and identity overrides
+            # (0.5.6): flags only — identity values are redacted.
+            "client_id": "**REDACTED**",
+            "denied_client_id": (
+                "**REDACTED**"
+                if entry.data.get(CONF_DENIED_CLIENT_ID)
+                else None
+            ),
+            "http_client_id_override": bool(
+                entry.options.get(CONF_HTTP_CLIENT_ID)
+            ),
+            "push_device_id_override": bool(
+                entry.options.get(CONF_PUSH_DEVICE_ID)
+            ),
             "login_backoff_active": coordinator._login_backoff_active(),
         },
         "mqtt_connected": client.connected if client is not None else False,

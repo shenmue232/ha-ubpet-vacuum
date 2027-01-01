@@ -81,10 +81,21 @@ class UcspAuthError(UcspError):
 class UcspClient:
     """Minimal UCSP client for one account."""
 
-    def __init__(self, session: aiohttp.ClientSession, client_id: str) -> None:
-        """Initialise with a stable client id (the app uses a device id)."""
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        client_id: str,
+        push_device_id_override: str | None = None,
+    ) -> None:
+        """Initialise with a stable client id (the app uses a device id).
+
+        push_device_id_override (0.5.6): a genuine phone push id
+        from the options flow, used verbatim in the push bind
+        instead of the derived format-matched id.
+        """
         self._session = session
         self.client_id = client_id
+        self._push_device_id_override = push_device_id_override or None
         self.access_token: str | None = None
         self.refresh_token: str | None = None
         self.user: dict[str, Any] | None = None
@@ -213,8 +224,12 @@ class UcspClient:
         issued by Alibaba's push SDK to that phone install. We
         send a format-matched id derived deterministically from
         our stable client id, so it is the same on every sign-in
-        for a given install, exactly as the app's is.
+        for a given install, exactly as the app's is. A genuine
+        phone push id from the options flow (0.5.6) overrides the
+        derived value verbatim.
         """
+        if self._push_device_id_override:
+            return self._push_device_id_override
         return _md5(f"{self.client_id}:push")
 
     async def report_presence(

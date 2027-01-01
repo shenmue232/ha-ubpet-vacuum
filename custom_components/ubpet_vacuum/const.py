@@ -13,6 +13,13 @@ CONF_REFRESH_TOKEN = "refresh_token"
 # whose sign-in was last refused (for one-time identity rotation).
 CONF_LAST_LOGIN_FAILURE = "last_login_failure"
 CONF_DENIED_CLIENT_ID = "denied_client_id"
+# Optional genuine phone identity overrides (0.5.6), set via the
+# options flow and stored in entry.options — never hardcoded.
+# http_client_id replaces the generated X-UBT-ClientId;
+# push_device_id replaces the derived push bind id. Removing an
+# option reverts to the generated/derived value.
+CONF_HTTP_CLIENT_ID = "http_client_id"
+CONF_PUSH_DEVICE_ID = "push_device_id"
 
 DEFAULT_AREA = "GB"
 
