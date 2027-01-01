@@ -68,6 +68,9 @@ WILDCARD_ATTRIBUTE = 0xFFFFFFFF
 # Clusters synced with a wildcard read on connect, mirroring the app.
 # Cluster 1005 (map) is included beyond the report's core list because
 # the app syncs map attribute 2 and return-to-dock needs a map id.
+# 0.5.5 adds 1006/1014/1101/1104 (app-synced clusters, APK dig
+# 1 Jan 2027 item 3) as a diagnostic: a reply on any of them proves
+# the read path even if the core clusters stay silent.
 READ_CLUSTERS = (
     (ENDPOINT_VACUUM, CLUSTER_GLOBAL_STATE),
     (ENDPOINT_VACUUM, CLUSTER_DIAGNOSIS),
@@ -75,6 +78,10 @@ READ_CLUSTERS = (
     (ENDPOINT_VACUUM, CLUSTER_NAVIGATION),
     (ENDPOINT_VACUUM, CLUSTER_SYSTEM_STATUS),
     (ENDPOINT_VACUUM, CLUSTER_MAP),
+    (ENDPOINT_VACUUM, 1006),
+    (ENDPOINT_VACUUM, 1014),
+    (ENDPOINT_VACUUM, 1101),
+    (ENDPOINT_VACUUM, 1104),
     (ENDPOINT_NODE, 0),
 )
 
@@ -159,6 +166,10 @@ class UbpetMqttClient:
         # None = no SUBACK seen yet), for diagnostics (0.4.9).
         self.subscriptions: dict[str, int | None] = {}
         self._pending_subs: list[str] = []
+        # 0.5.5: one batched SUBSCRIBE packet (app shape, APK dig
+        # 1 Jan 2027 item 2); initial reads wait for its SUBACK.
+        self._pending_sub_mid: int | None = None
+        self._initial_reads_pending = False
         self._has_state = False
         self._map_id: str | None = None
 
@@ -322,19 +333,40 @@ class UbpetMqttClient:
         self.connected = True
         self.last_error = None
         _LOGGER.info("UBPet MQTT connected")
-        for topic in self._subscribe_topics():
-            # QoS 1, matching the app: every subscription it makes
-            # requests AT_LEAST_ONCE (Lfe/i;->h() -> Subscription
-            # qosValue=1; transport dig 28 Dec 2026). We originally
-            # subscribed at QoS 0; UBTECH's gateway granted those
-            # subscriptions but delivered nothing to them, live
-            # through whole cleans — the app's QoS 1 is the one
-            # wire-level difference in the whole stack.
-            self._pending_subs.append(topic)
+        # QoS 1, matching the app: every subscription it makes
+        # requests AT_LEAST_ONCE (Lfe/i;->h() -> Subscription
+        # qosValue=1; transport dig 28 Dec 2026).
+        # 0.5.5 (APK dig 1 Jan 2027 item 2): the app re-sends all
+        # registered subscriptions in ONE SUBSCRIBE packet on
+        # CONNACK, and its UI-driven reads normally land after
+        # SUBACK. Match that packet shape: batch all five topics
+        # into a single subscribe call and hold the initial reads
+        # until the SUBACK for that packet arrives (_on_subscribe).
+        topics = self._subscribe_topics()
+        self._pending_subs = list(topics)
+        for topic in topics:
             self.subscriptions[topic] = None
-            client.subscribe(topic, qos=1)
-            _LOGGER.debug("UBPet MQTT subscribed to %s", topic)
-        self._send_initial_reads()
+        result, mid = client.subscribe([(topic, 1) for topic in topics])
+        if result == mqtt.MQTT_ERR_SUCCESS:
+            self._pending_sub_mid = mid
+            self._initial_reads_pending = True
+            _LOGGER.debug(
+                "UBPet MQTT batched subscribe sent (mid=%s, %d topics)",
+                mid,
+                len(topics),
+            )
+        else:
+            # No SUBACK will follow a locally-failed subscribe;
+            # fall back to the pre-0.5.5 behaviour rather than
+            # never reading.
+            _LOGGER.warning(
+                "UBPet MQTT batched subscribe failed locally (rc=%s); "
+                "sending initial reads anyway",
+                result,
+            )
+            self._pending_sub_mid = None
+            self._initial_reads_pending = False
+            self._send_initial_reads()
         self._notify()
 
     def _on_subscribe(
@@ -358,11 +390,28 @@ class UbpetMqttClient:
                     mid,
                     qos,
                 )
+        # 0.5.5: release the initial reads once the batched
+        # SUBSCRIBE is acknowledged (even if a topic was refused —
+        # the reply topics may still be granted, and the 60 s
+        # re-read loop keeps retrying regardless).
+        if self._initial_reads_pending and mid == self._pending_sub_mid:
+            self._pending_sub_mid = None
+            self._initial_reads_pending = False
+            _LOGGER.info(
+                "UBPet MQTT subscriptions acknowledged; "
+                "sending initial reads"
+            )
+            self._send_initial_reads()
 
     def _on_disconnect(
         self, client: mqtt.Client, userdata: Any, rc: int
     ) -> None:
         self.connected = False
+        # A SUBACK for the old connection will never arrive;
+        # reconnect re-subscribes and re-arms the gated reads.
+        self._pending_sub_mid = None
+        self._pending_subs = []
+        self._initial_reads_pending = False
         if rc != 0 and not self._stopped:
             _LOGGER.warning(
                 "UBPet MQTT disconnected unexpectedly (rc=%s); "
