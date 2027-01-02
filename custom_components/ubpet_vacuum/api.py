@@ -410,3 +410,55 @@ class UcspClient:
             or "MQTT login failed"
         )
         raise UcspError(str(message), result.get("code"))
+
+    # -- device maps (v0.6, read-only) --------------------------------
+
+    async def get_device_maps(
+        self, domain: str, device_id: str
+    ) -> list[dict[str, Any]]:
+        """List saved maps, newest first (probe 2 Jan 2027)."""
+        data = await self._request(
+            "GET",
+            f"{domain}/vacuum/v1/device-map/list"
+            f"?deviceId={device_id}&pageNum=1&pageSize=20",
+            authorized=True,
+        )
+        records = data.get("records") if isinstance(data, dict) else data
+        return [r for r in (records or []) if isinstance(r, dict)]
+
+    async def get_file_download_url(
+        self, domain: str, resource_id: Any
+    ) -> str | None:
+        """Fresh download URL for a file resource.
+
+        The signed OSS URLs inside the map DTO answer 403; this
+        endpoint returns a working regional URL. The URL is used
+        server-side only and never logged or exposed.
+        """
+        data = await self._request(
+            "GET",
+            f"{domain}{PLATFORM}/file-resource/download/get-batch"
+            f"?resourceIds={resource_id}",
+            authorized=True,
+        )
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if isinstance(item, dict):
+                url = item.get("downloadUrl") or item.get("url")
+                if url:
+                    return str(url)
+        return None
+
+    async def download_bytes(self, url: str) -> bytes:
+        """Download a resource without logging its signed URL."""
+        try:
+            async with self._session.get(
+                url, timeout=aiohttp.ClientTimeout(total=30)
+            ) as resp:
+                if resp.status != 200:
+                    raise UcspError(
+                        f"Map resource download failed ({resp.status})"
+                    )
+                return await resp.read()
+        except aiohttp.ClientError as err:
+            raise UcspError("Map resource download failed") from err

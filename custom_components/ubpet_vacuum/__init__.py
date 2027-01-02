@@ -38,11 +38,12 @@ from .const import (
     DOMAIN,
     PRODUCT_KEY,
 )
+from .map_render import parse_areas, render_map_png
 from .mqtt_client import UbpetMqttClient
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.SENSOR, Platform.VACUUM]
+PLATFORMS = [Platform.SENSOR, Platform.VACUUM, Platform.CAMERA]
 
 SCAN_INTERVAL = timedelta(minutes=5)
 
@@ -98,6 +99,10 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         # patience lives in the entry data (0.5.1, see _login).
         self.last_error: str | None = None
         self.last_success: str | None = None
+        # v0.6 static map: rendered PNG + metadata, refreshed on
+        # poll only when the latest map version changes.
+        self.map_data: dict[str, Any] | None = None
+        self._map_key: Any = None
 
     def _login_backoff_active(self) -> bool:
         """True while a recent sign-in failure is still cooling off.
@@ -167,6 +172,7 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
         try:
             devices = await self.client.get_devices(domain)
             await self._fetch_mqtt_info(domain)
+            await self._fetch_map(domain, devices)
             if not self._bound_once:
                 # First update after (re)setup: bind MQTT to a
                 # genuinely fresh sign-in (see _rebind_mqtt). Later
@@ -205,8 +211,97 @@ class UbpetCoordinator(DataUpdateCoordinator[Any]):
 
         self._clear_login_failure()
         self._save_tokens()
+        await self._fetch_map(domain, devices)
         await self._rebind_mqtt(domain, devices)
         return devices
+
+    async def _fetch_map(self, domain: str, devices: Any) -> None:
+        """Fetch + render latest saved map (v0.6, read-only).
+
+        Never fails the update. Signed URLs stay server-side.
+        Probe 2 Jan: map endpoints answer with the stored
+        client_id; the genuine-phone http_client_id option got
+        401, so fall back to a stored-id client sharing tokens.
+        """
+        try:
+            device_list = _device_list(devices)
+            if not device_list:
+                return
+            device_id = str(_first(device_list[0], _ID_KEYS) or "")
+            if not device_id:
+                return
+            clients = [self.client]
+            stored_id = str(self.config_entry.data.get(CONF_CLIENT_ID) or "")
+            if stored_id and stored_id != self.client.client_id:
+                alt = UcspClient(self.client._session, stored_id)
+                alt.access_token = self.client.access_token
+                alt.refresh_token = self.client.refresh_token
+                clients.append(alt)
+            last_err: Exception | None = None
+            for client in clients:
+                try:
+                    maps = await client.get_device_maps(domain, device_id)
+                    if not maps:
+                        return
+                    latest = maps[0]
+                    key = (latest.get("mapId"), latest.get("version"),
+                           latest.get("updateTime"))
+                    if key == self._map_key and self.map_data:
+                        return
+                    ground_id = next(
+                        (v for k, v in latest.items()
+                         if "ground" in k.lower()
+                         and "resource" in k.lower()
+                         and "url" not in k.lower() and v),
+                        None,
+                    )
+                    if ground_id is None:
+                        _LOGGER.warning(
+                            "UBPet map: no ground resource id in %s",
+                            sorted(latest.keys()),
+                        )
+                        return
+                    url = await client.get_file_download_url(
+                        domain, ground_id
+                    )
+                    if not url:
+                        return
+                    ground = await client.download_bytes(url)
+                    map_view = latest.get("mapView") or {}
+                    png = await self.hass.async_add_executor_job(
+                        render_map_png, ground, map_view
+                    )
+                    if not png:
+                        return
+                    self._map_key = key
+                    self.map_data = {
+                        "png": png,
+                        "map_name": latest.get("deviceMapName"),
+                        "map_id": latest.get("mapId"),
+                        "map_unique_id": latest.get("mapUniqueId"),
+                        "version": latest.get("version"),
+                        "updated": latest.get("updateTime"),
+                        "width": map_view.get("w"),
+                        "height": map_view.get("h"),
+                        "rooms": [
+                            {"aid": a["aid"], "name": a["name"]}
+                            for a in parse_areas(map_view)
+                        ],
+                        "dock": map_view.get("dock"),
+                        "map_count": len(maps),
+                    }
+                    _LOGGER.info(
+                        "UBPet map rendered: %s rooms=%s",
+                        latest.get("deviceMapName"),
+                        len(self.map_data["rooms"]),
+                    )
+                    return
+                except Exception as err:  # noqa: BLE001
+                    last_err = err
+            if last_err is not None:
+                _LOGGER.warning("UBPet map fetch failed: %s", last_err)
+        except Exception:  # noqa: BLE001 - map never fails poll
+            _LOGGER.debug("UBPet map fetch error", exc_info=True)
 
     async def _rebind_mqtt(
         self, domain: str, devices: Any = None
