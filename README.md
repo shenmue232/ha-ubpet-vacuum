@@ -10,11 +10,9 @@ signing scheme, reverse engineered from the Android app
 
 ## Status
 
-**v0.1.0 — discovery release.** Sign-in works against the real cloud
-and the account's device list is pulled into Home Assistant as sensors
-(one per device, with the full raw device record as attributes). Vacuum
-control entities come once the device record and command protocol are
-mapped.
+**v0.5.10 — working.** Verified live 2 Jan 2027 on a V10 Cyclone:
+battery, docked/cleaning state, start and return-to-base commands
+all work in Home Assistant.
 
 ## Install (manual)
 
