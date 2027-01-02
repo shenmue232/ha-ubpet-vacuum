@@ -10,7 +10,7 @@ signing scheme, reverse engineered from the Android app
 
 ## Status
 
-**v0.5.10 — working.** Verified live 2 Jan 2027 on a V10 Cyclone:
+**v0.6.0 — working, with a static map camera.** Verified live 2 Jan 2027 on a V10 Cyclone:
 battery, docked/cleaning state, start and return-to-base commands
 all work in Home Assistant.
 
