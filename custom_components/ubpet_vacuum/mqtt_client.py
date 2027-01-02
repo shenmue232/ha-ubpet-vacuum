@@ -188,6 +188,8 @@ class UbpetMqttClient:
         credential_refresher: Callable[[], Awaitable[dict[str, Any]]] | None = None,
         on_update: Callable[[], None] | None = None,
         app_tls_shape: bool = False,
+        persistent_session: bool = False,
+        subscribe_only: bool = False,
     ) -> None:
         """Initialise (does not connect; call connect()).
 
@@ -208,6 +210,14 @@ class UbpetMqttClient:
         # 0.5.7: app-shaped TLS (no hostname check, no SNI),
         # option-gated, default off — see _make_app_tls_context.
         self._app_tls_shape = app_tls_shape
+        self._persistent_session = persistent_session
+        self._subscribe_only = subscribe_only
+        self.connack_rc = None
+        self.inbound_count = 0
+        self.inbound_topics = []
+        self.publish_count = 0
+        self.inbound_details = []
+        self.session_present = None
 
         self._mqtt_info = mqtt_info
         self._host, self._port, self._tls = _parse_broker_url(
@@ -300,6 +310,7 @@ class UbpetMqttClient:
         client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION1,
             client_id=self._client_id,
+            clean_session=not self._persistent_session,
         )
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
@@ -391,6 +402,14 @@ class UbpetMqttClient:
             else:
                 summary[key] = value
         summary["device_online"] = self.device_online
+        summary["clean_session"] = not self._persistent_session
+        summary["session_present"] = self.session_present
+        summary["subscribe_only"] = self._subscribe_only
+        summary["connack_rc"] = self.connack_rc
+        summary["inbound_count"] = self.inbound_count
+        summary["inbound_topics"] = list(self.inbound_topics)
+        summary["publish_count"] = self.publish_count
+        summary["inbound_details"] = list(self.inbound_details[-30:])
         for topic, granted in self.subscriptions.items():
             summary[f"sub:{topic}"] = granted
         return summary
@@ -400,6 +419,7 @@ class UbpetMqttClient:
     def _on_connect(
         self, client: mqtt.Client, userdata: Any, flags: Any, rc: int
     ) -> None:
+        self.connack_rc = rc
         if rc != 0:
             self.connected = False
             self.last_error = f"Broker refused connection (rc={rc})"
@@ -410,7 +430,9 @@ class UbpetMqttClient:
             return
         self.connected = True
         self.last_error = None
-        _LOGGER.info("UBPet MQTT connected")
+        if isinstance(flags, dict):
+            self.session_present = bool(flags.get("session present"))
+        _LOGGER.info("UBPet MQTT connected (clean_session=%s, session_present=%s)", not self._persistent_session, self.session_present)
         # QoS 1, matching the app: every subscription it makes
         # requests AT_LEAST_ONCE (Lfe/i;->h() -> Subscription
         # qosValue=1; transport dig 28 Dec 2026).
@@ -510,6 +532,8 @@ class UbpetMqttClient:
         # DIAGNOSTIC (0.4.3): log every arriving topic at INFO so the
         # robot's real publish topics are visible in the HA log even
         # if decoding then fails.
+        self.inbound_count += 1
+        self.inbound_topics.append(msg.topic)
         _LOGGER.info(
             "UBPet MQTT message received on topic %s (%d bytes)",
             msg.topic,
@@ -530,6 +554,20 @@ class UbpetMqttClient:
             return
         message = proto.decode_interaction(payload)
         opcode = message["opcode"]
+        detail = {"topic_suffix": topic.rsplit("/",2)[-1], "bytes": len(payload), "opcode": opcode}
+        try:
+            if opcode == proto.OP_STATUS_RESPONSE:
+                detail["status"] = proto.decode_status_response(message["payload"])
+            elif opcode == proto.OP_REPORT_DATA:
+                a,e = proto.decode_report_data(message["payload"]); detail["attrs"]=[str(x["path"]) for x in a]; detail["events"]=len(e)
+                detail["fields"]=[(f,w,len(v) if isinstance(v,(bytes,bytearray)) else v) for f,w,v in proto.iter_fields(message["payload"])][:10]
+                for f,w,v in proto.iter_fields(message["payload"]):
+                    if w==2:
+                        detail[f"sub{f}"]=[(ff,ww,len(vv) if isinstance(vv,(bytes,bytearray)) else vv) for ff,ww,vv in proto.iter_fields(v)][:10]
+                        break
+        except Exception as err:
+            detail["decode_error"]=type(err).__name__
+        self.inbound_details.append(detail)
         body = message["payload"]
         _LOGGER.debug(
             "UBPet MQTT message on %s: opcode=%s exchange=%s",
@@ -672,6 +710,10 @@ class UbpetMqttClient:
         if self._client is None:
             _LOGGER.warning("UBPet MQTT publish attempted while stopped")
             return
+        if self._subscribe_only:
+            _LOGGER.warning("UBPet MQTT subscribe-only: suppressing publish")
+            return
+        self.publish_count += 1
         self._client.publish(topic, payload, qos=0, retain=False)
 
     def _send_invoke(
@@ -686,6 +728,9 @@ class UbpetMqttClient:
 
     def _send_initial_reads(self) -> None:
         """Wildcard-read each synced cluster, mirroring the app."""
+        if self._subscribe_only:
+            _LOGGER.info("UBPet MQTT subscribe-only: suppressing initial reads")
+            return
         for endpoint, cluster in READ_CLUSTERS:
             payload = proto.encode_read_request(
                 [(endpoint, cluster, WILDCARD_ATTRIBUTE)]

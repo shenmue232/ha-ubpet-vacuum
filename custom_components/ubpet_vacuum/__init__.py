@@ -31,6 +31,8 @@ from .const import (
     CONF_DOMAIN_URL,
     CONF_HTTP_CLIENT_ID,
     CONF_LAST_LOGIN_FAILURE,
+    CONF_MQTT_PERSISTENT_SESSION,
+    CONF_MQTT_SUBSCRIBE_ONLY,
     CONF_PUSH_DEVICE_ID,
     CONF_REFRESH_TOKEN,
     DOMAIN,
@@ -360,6 +362,8 @@ def _ensure_mqtt_client(
         on_update=_notify,
         # App TLS shape (0.5.7), default off.
         app_tls_shape=bool(entry.options.get(CONF_APP_TLS_SHAPE)),
+        persistent_session=bool(entry.options.get(CONF_MQTT_PERSISTENT_SESSION)),
+        subscribe_only=bool(entry.options.get(CONF_MQTT_SUBSCRIBE_ONLY)),
     )
     coordinator.mqtt_client = client
     client.connect()

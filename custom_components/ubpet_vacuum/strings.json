@@ -31,7 +31,8 @@
         "data": {
           "http_client_id": "HTTP client ID (X-UBT-ClientId)",
           "push_device_id": "Push device ID",
-          "app_tls_shape": "App TLS shape (no hostname check, no SNI)"
+          "app_tls_shape": "App TLS shape (no hostname check, no SNI)",
+          "mqtt_persistent_session": "Persistent MQTT session (diagnostic, clean_session=False)"
         }
       }
     }

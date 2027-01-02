@@ -25,6 +25,8 @@ CONF_PUSH_DEVICE_ID = "push_device_id"
 # setup (APK dig 1 Jan 2027 item 4). Certificate chain is still
 # verified against system CAs. Diagnostic/elimination test only.
 CONF_APP_TLS_SHAPE = "app_tls_shape"
+CONF_MQTT_PERSISTENT_SESSION = "mqtt_persistent_session"
+CONF_MQTT_SUBSCRIBE_ONLY = "mqtt_subscribe_only"
 
 DEFAULT_AREA = "GB"
 

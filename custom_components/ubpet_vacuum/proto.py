@@ -303,9 +303,9 @@ def decode_report_data(payload: bytes) -> tuple[list[dict[str, Any]], list[dict[
         if wire_type != WT_LEN:
             continue
         if field == 2:
-            data_ib = first_bytes(value, 1)
-            if data_ib is None:
-                continue
+            # Live 2 Jan 2027: AttributeReportIB is field 2 directly,
+            # containing AttributeDataIB in its field 2 (no field-1 wrapper).
+            data_ib = first_bytes(value, 2) or first_bytes(value, 1) or value
             report = _decode_attribute_data(data_ib)
             if report is not None:
                 attributes.append(report)

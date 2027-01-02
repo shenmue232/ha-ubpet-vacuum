@@ -394,6 +394,10 @@ class UcspClient:
         )
         data = result.get("data")
         if isinstance(data, dict) and data.get("mqttUrl"):
+            _LOGGER.info("UBPet MQTT login response keys: %s", sorted(data.keys()))
+            unexpected = sorted(set(data) - {"mqttUrl", "username", "password"})
+            if unexpected:
+                _LOGGER.warning("UBPet MQTT login unexpected keys: %s", unexpected)
             _LOGGER.info(
                 "UBPet MQTT login ok: mqttUrl=%s username=%s",
                 data.get("mqttUrl"),

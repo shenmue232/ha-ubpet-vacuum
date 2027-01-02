@@ -31,6 +31,8 @@ from .const import (
     CONF_CLIENT_ID,
     CONF_DOMAIN_URL,
     CONF_HTTP_CLIENT_ID,
+    CONF_MQTT_PERSISTENT_SESSION,
+    CONF_MQTT_SUBSCRIBE_ONLY,
     CONF_PUSH_DEVICE_ID,
     CONF_REFRESH_TOKEN,
     DEFAULT_AREA,
@@ -135,6 +137,10 @@ def _clean_identity_options(
     # (off, secure TLS) is also the absent-option state.
     if user_input.get(CONF_APP_TLS_SHAPE):
         options[CONF_APP_TLS_SHAPE] = True
+    if user_input.get(CONF_MQTT_PERSISTENT_SESSION):
+        options[CONF_MQTT_PERSISTENT_SESSION] = True
+    if user_input.get(CONF_MQTT_SUBSCRIBE_ONLY):
+        options[CONF_MQTT_SUBSCRIBE_ONLY] = True
     return options, errors
 
 
@@ -164,6 +170,14 @@ class UbpetVacuumOptionsFlow(OptionsFlow):
                 vol.Optional(
                     CONF_APP_TLS_SHAPE,
                     default=bool(current.get(CONF_APP_TLS_SHAPE)),
+                ): bool,
+                vol.Optional(
+                    CONF_MQTT_PERSISTENT_SESSION,
+                    default=bool(current.get(CONF_MQTT_PERSISTENT_SESSION)),
+                ): bool,
+                vol.Optional(
+                    CONF_MQTT_SUBSCRIBE_ONLY,
+                    default=bool(current.get(CONF_MQTT_SUBSCRIBE_ONLY)),
                 ): bool,
             }
         )

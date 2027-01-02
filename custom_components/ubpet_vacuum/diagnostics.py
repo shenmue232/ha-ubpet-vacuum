@@ -15,6 +15,7 @@ from .const import (
     CONF_CLIENT_ID,
     CONF_DENIED_CLIENT_ID,
     CONF_HTTP_CLIENT_ID,
+    CONF_MQTT_PERSISTENT_SESSION,
     CONF_PUSH_DEVICE_ID,
     CONF_REFRESH_TOKEN,
     DOMAIN,
@@ -31,6 +32,8 @@ TO_REDACT = {
     CONF_PUSH_DEVICE_ID,
     "password",
     "pushDeviceId",
+    "username",
+    "mqttUrl",
 }
 
 
@@ -46,7 +49,7 @@ async def async_get_config_entry_diagnostics(
             dict(entry.options), TO_REDACT
         ),
         "devices": async_redact_data(coordinator.data, TO_REDACT),
-        "mqtt_info": async_redact_data(coordinator.mqtt_info, TO_REDACT),
+        "mqtt_info_keys": sorted(coordinator.mqtt_info.keys()) if isinstance(coordinator.mqtt_info, dict) else None,
         "mqtt_error": coordinator.mqtt_error,
         "coordinator": {
             "last_error": coordinator.last_error,
@@ -69,6 +72,7 @@ async def async_get_config_entry_diagnostics(
             "app_tls_shape": bool(
                 entry.options.get(CONF_APP_TLS_SHAPE)
             ),
+            "mqtt_persistent_session": bool(entry.options.get(CONF_MQTT_PERSISTENT_SESSION)),
             "login_backoff_active": coordinator._login_backoff_active(),
         },
         "mqtt_connected": client.connected if client is not None else False,
